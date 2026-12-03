@@ -1,0 +1,70 @@
+# ~/.config/systemd/user/minissl.service
+#
+# A user service: no root, no system unit, no privileges, nothing outside your
+# home directory.
+#
+#   make build
+#   install -Dm 0755 minissl ~/.local/bin/minissl
+#   ~/.local/bin/minissl --state ~/.local/share/minissl ca init \
+#        --public-url https://ca.internal:19443 --server-san dns:ca.internal
+#   install -Dm 0644 packaging/systemd/minissl.service \
+#        ~/.config/systemd/user/minissl.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now minissl
+#   systemctl --user status minissl
+#
+# It lives in your login session. To keep it running when you are logged out,
+# and to start it at boot, enable lingering (no privileges needed for your own
+# account):  loginctl enable-linger $USER
+#
+# Ports, paths and extra flags: edit the Environment= lines below, then
+#   systemctl --user daemon-reload && systemctl --user restart minissl
+# A restart is graceful: SIGTERM lets in-flight requests finish. There is no
+# ExecReload on purpose — the token and the server certificate settings are
+# re-read from disk while the service runs, so the changes you make most often
+# need no restart at all, and the ones that do (the listen addresses) are not
+# something a reload can apply either.
+
+[Unit]
+Description=miniSSL local test CA
+# A user manager has no network target; serve binds and, with Restart=always,
+# retries on its own.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+
+# %h expands to your home directory; ${...} below is expanded by systemd from
+# this environment, and an empty MINISSL_ARGS simply adds nothing.
+Environment=MINISSL_STATE=%h/.local/share/minissl
+Environment=MINISSL_HTTP=127.0.0.1:19080
+Environment=MINISSL_HTTPS=127.0.0.1:19443
+Environment=MINISSL_ARGS=
+
+WorkingDirectory=%h
+ExecStart=%h/.local/bin/minissl serve \
+  --state ${MINISSL_STATE} \
+  --http ${MINISSL_HTTP} \
+  --https ${MINISSL_HTTPS} \
+  ${MINISSL_ARGS}
+
+Restart=always
+RestartSec=2s
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SyslogIdentifier=minissl
+
+# Keys are written 0600 and directories 0700 no matter the umask you started
+# the manager with.
+UMask=0077
+
+# No sandboxing directives here on purpose. This is a CA for test environments,
+# and the ones a user manager offers (PrivateTmp, PrivateDevices, Protect*,
+# SystemCallFilter, MemoryDenyWriteExecute, ...) need unprivileged user
+# namespaces, which many hosts refuse: the service then dies in a loop with
+# status=218/CAPABILITIES. Add them yourself if your host allows them
+# (cat /proc/sys/user/max_user_namespaces must be > 0, and
+# kernel.unprivileged_userns_clone, where the knob exists, must be 1).
+
+[Install]
+WantedBy=default.target

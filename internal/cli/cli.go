@@ -1012,7 +1012,10 @@ func runServe(args []string) int {
 		Logger:    logger,
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP is `systemctl reload minissl`: the listeners shut down gracefully,
+	// systemd brings the service straight back, and the new process re-reads
+	// config.json — the public URL, the server names, the token.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	logger.Info("minissl", "version", Version, "state", g.state)

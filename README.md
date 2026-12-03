@@ -67,6 +67,7 @@ curl -fsS http://ca.internal:19080/ca.pem -o ca.pem       # distribute the root
 - [State directory](#state-directory)
 - [Configuration](#configuration)
 - [Security notes](#security-notes)
+- [Running as a user service](#running-as-a-user-service)
 - [Limitations](#limitations)
 - [Development](#development)
 - [License](#license)
@@ -485,11 +486,70 @@ Deliberately out of scope, to stay small:
   it after they expire.
 - No clustering: one state directory, protected by a local file lock.
 
+## Running as a user service
+
+`packaging/systemd/minissl.service` is a **user** unit: it runs as you, inside
+your login session, needs no root, and touches nothing outside your home
+directory.
+
+```sh
+make user-unit                     # binary -> ~/.local/bin, unit -> ~/.config/systemd/user
+~/.local/bin/minissl --state ~/.local/share/minissl ca init \
+     --public-url https://ca.internal:19443 \
+     --server-san dns:ca.internal --server-san ip:10.0.0.5
+systemctl --user enable --now minissl
+systemctl --user status minissl
+journalctl --user -u minissl -f
+```
+
+`ca init` runs before the first start: it creates the root key in the state
+directory.
+
+| | |
+|---|---|
+| account | you — no service user, no privileges, no system unit |
+| state | `~/.local/share/minissl` (`MINISSL_STATE`) |
+| binary | `~/.local/bin/minissl`, static (`CGO_ENABLED=0`) |
+| listeners | `127.0.0.1:19080` and `127.0.0.1:19443` (`MINISSL_HTTP`, `MINISSL_HTTPS`) |
+| extra flags | `MINISSL_ARGS` |
+| restart | `Restart=always`, `RestartSec=2s`, graceful `SIGTERM`, `UMask=0077` |
+
+Ports, paths and flags are the `Environment=` lines at the top of the unit; edit
+them, then `systemctl --user daemon-reload && systemctl --user restart minissl`.
+A restart is graceful: `SIGTERM` lets in-flight requests finish. There is no
+reload on purpose — the token and the server certificate settings are re-read
+from disk while the service runs, so rotating a token needs no restart at all,
+and the changes that do need one (the listen addresses) are not something a
+reload can apply either.
+
+To keep the service up when you are logged out, and to have it start at boot:
+
+```sh
+loginctl enable-linger $USER       # your own account, no privileges needed
+```
+
+The unit applies **no sandboxing**, deliberately: this is a CA for test
+environments, and the directives a user manager offers (`PrivateTmp`,
+`Protect*`, `SystemCallFilter`, `MemoryDenyWriteExecute`, ...) need unprivileged
+user namespaces, which many hosts refuse. Add them yourself if your host allows
+them (`cat /proc/sys/user/max_user_namespaces` > 0, and
+`kernel.unprivileged_userns_clone` = 1 where the knob exists); a host that says
+no fails the service in a loop with `status=218/CAPABILITIES`.
+
+- If you do enable `PrivateTmp`, it covers `/tmp` **and** `/var/tmp`, so keep
+  the state directory out of both.
+- Ports below 1024 need privileges a user service does not have. Keep 19080 and
+  19443, or put nginx in front.
+- Ports below 1024 need privileges a user service does not have. Keep 19080 and
+  19443, or put nginx in front.
+- Back up `~/.local/share/minissl`: the root key is the crown.
+
 ## Development
 
 ```
 cmd/minissl/         the binary
 config.json.example  a documented starting point for state/config.json
+packaging/systemd/   a user service unit
 internal/ca/         the CA: root, issuance, revocation, CRL, state, locking
 internal/api/        the HTTP/HTTPS API: routing, auth, handlers
 internal/cli/        the command line: flags, commands, output
