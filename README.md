@@ -45,6 +45,9 @@ dependencies, no OpenSSL at runtime. All X.509 work (keys, certificates, CRLs)
 uses `crypto/x509`; the OpenSSL command line is used by the test script as an
 independent verifier.
 
+Free software under the [MIT License](LICENSE): use it, copy it, modify it,
+ship it, and there is no warranty of any kind. See [License](#license).
+
 ```
 minissl ca init --public-url http://ca.internal:19080     # one root CA
 minissl serve                                             # :19080 HTTP, :19443 HTTPS
@@ -66,6 +69,7 @@ curl -fsS http://ca.internal:19080/ca.pem -o ca.pem       # distribute the root
 - [Security notes](#security-notes)
 - [Limitations](#limitations)
 - [Development](#development)
+- [License](#license)
 
 ## Build and install
 
@@ -397,3 +401,34 @@ stay unique under 24 concurrent issuances, and the server leaf follows the
 configured public URL. The API tests cover auth, the public endpoints, the
 issue/revoke flow, validation and status codes. `scripts/e2e.sh` repeats the
 whole story through the CLI, the API and `openssl verify -crl_check`.
+
+## License
+
+miniSSL is released under the terms of the MIT License; the full text is in
+[LICENSE](LICENSE).
+
+```
+Copyright (c) 2026 Danil Shein
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The "as is, without warranty" clause is not boilerplate here: this is a
+development and testing tool, and the disclaimer at the top of this file spells
+out why it must not carry any production or security responsibility.
