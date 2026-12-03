@@ -3,6 +3,7 @@ package ca
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -12,9 +13,15 @@ import (
 	"time"
 )
 
-// ServerSANs is the name set of the CA server's own TLS leaf: everything a
-// client plausibly connects to, so `https://localhost:19443`, the machine's
-// hostname and the configured public URL all verify against the root CA.
+// ServerSANs is the name set of the CA server's own TLS leaf: the names the
+// operator configured with `ca init --server-san` / `minissl ca san`, plus the
+// ones this machine is plausibly reached on — localhost, the loopback pair, the
+// hostname and the host in public_url.
+//
+// This is the certificate clients verify when they connect to the API, so it is
+// the one that has to carry the FQDN and the address they actually type. The
+// root CA certificate carries no hostnames at all: a TLS client never matches a
+// trust anchor against a name, so names belong on this leaf, never on the root.
 func (c *CA) ServerSANs() SANs {
 	dns := []string{"localhost"}
 	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.ParseIP("::1")}
@@ -40,11 +47,21 @@ func (c *CA) ServerSANs() SANs {
 			}
 		}
 	}
-	sans, err := ParseSANs(sanArgs(dns, ips))
+
+	args := sanArgs(dns, ips)
+	// Operator-set names come last and win: ParseSANs deduplicates, so the
+	// automatic set never overrides an explicit choice.
+	if extra, err := ParseSANs(c.cfg.ServerSANs); err == nil {
+		args = append(args, extra.all()...)
+	} else {
+		slog.Warn("ignoring the configured server names", "err", err)
+	}
+
+	sans, err := ParseSANs(args)
 	if err != nil {
-		// Every input above is machine-generated and well-formed; a failure
-		// here means the hostname is not a legal DNS name, which is rare and
-		// non-fatal: fall back to the loopback pair.
+		// Every automatic input above is machine-generated and well-formed; a
+		// failure here means a configured name is not a legal DNS name, which is
+		// rare and non-fatal: fall back to the loopback pair.
 		sans, _ = ParseSANs([]string{"dns:localhost", "ip:127.0.0.1", "ip:::1"})
 	}
 	return sans
@@ -121,8 +138,10 @@ func (c *CA) serverLeafUsable(minRemaining time.Duration, want SANs) (certPEM, k
 	if time.Now().Add(minRemaining).After(crt.NotAfter) {
 		return nil, nil, false // expiring soon: renew it now
 	}
-	if !supersetOf(crt.DNSNames, want.DNS) {
-		return nil, nil, false // a name was added (new hostname, new public URL)
+	// A name that is configured but absent from the certificate in service
+	// forces a reissue — for DNS names and for addresses alike.
+	if !supersetOf(crt.DNSNames, want.DNS) || !supersetOfIPs(crt.IPAddresses, want.IPs) {
+		return nil, nil, false
 	}
 	rec, err := c.Get(IDServer)
 	if err != nil || rec.Status == StatusRevoked {
@@ -139,6 +158,27 @@ func supersetOf(have, want []string) bool {
 	}
 	for _, w := range want {
 		if !set[strings.ToLower(w)] {
+			return false
+		}
+	}
+	return true
+}
+
+// supersetOfIPs is supersetOf over IP addresses, compared by value so that the
+// 4-byte and 16-byte encodings of the same address match.
+func supersetOfIPs(have []net.IP, want []net.IP) bool {
+	for _, w := range want {
+		if w == nil {
+			continue
+		}
+		found := false
+		for _, h := range have {
+			if h.Equal(w) {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 	}

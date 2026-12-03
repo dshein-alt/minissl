@@ -24,6 +24,10 @@ func (s SANs) empty() bool {
 	return len(s.DNS) == 0 && len(s.IPs) == 0 && len(s.Emails) == 0 && len(s.URIs) == 0
 }
 
+// List renders the set back into the "dns:x" / "ip:x" form used in records and
+// in the configuration.
+func (s SANs) List() []string { return s.all() }
+
 // all renders the set back into the "dns:x" / "ip:x" form used in records.
 func (s SANs) all() []string {
 	out := make([]string, 0, len(s.DNS)+len(s.IPs)+len(s.Emails)+len(s.URIs))

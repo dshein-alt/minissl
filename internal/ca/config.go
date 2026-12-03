@@ -28,15 +28,19 @@ const (
 // Zero values mean "not set" and fall back to the defaults above, so a config
 // written by an older version keeps working.
 type Config struct {
-	Token              string    `json:"token,omitempty"`
-	PublicURL          string    `json:"public_url,omitempty"`
-	HTTPAddr           string    `json:"http_addr,omitempty"`
-	HTTPSAddr          string    `json:"https_addr,omitempty"`
-	RootLifetimeDays   int       `json:"root_lifetime_days,omitempty"`
-	LeafLifetimeDays   int       `json:"leaf_lifetime_days,omitempty"`
-	CRLNextUpdateHours int       `json:"crl_next_update_hours,omitempty"`
-	RootCN             string    `json:"root_cn,omitempty"`
-	CreatedAt          time.Time `json:"created_at,omitempty"`
+	Token              string `json:"token,omitempty"`
+	PublicURL          string `json:"public_url,omitempty"`
+	HTTPAddr           string `json:"http_addr,omitempty"`
+	HTTPSAddr          string `json:"https_addr,omitempty"`
+	RootLifetimeDays   int    `json:"root_lifetime_days,omitempty"`
+	LeafLifetimeDays   int    `json:"leaf_lifetime_days,omitempty"`
+	CRLNextUpdateHours int    `json:"crl_next_update_hours,omitempty"`
+	RootCN             string `json:"root_cn,omitempty"`
+	// ServerSANs are the extra names of the API's own TLS leaf, in the
+	// "dns:x" / "ip:y" form: the FQDN and the address clients reach this
+	// server on. The root CA certificate carries no hostnames.
+	ServerSANs []string  `json:"server_sans,omitempty"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
 }
 
 // NewToken returns a fresh 256-bit hex API token.
@@ -90,6 +94,17 @@ func (c *CA) CurrentToken() (token string, ok bool) {
 		return "", false
 	}
 	return cfg.Token, true
+}
+
+// ConfigStamp reports the modification time of state/config.json, so a running
+// server can tell that the configuration (a server name, the public URL)
+// changed under it without re-reading the world on every handshake.
+func (c *CA) ConfigStamp() (time.Time, error) {
+	st, err := os.Stat(c.path(FileConfig))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.ModTime(), nil
 }
 
 // readConfigFile reads one config.json without touching the in-memory copy.
@@ -189,5 +204,26 @@ func (c *CA) SetPublicURL(url string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg.PublicURL = url
+	return c.saveConfig()
+}
+
+// ServerSANsConfig returns the extra server names on record, as configured.
+func (c *CA) ServerSANsConfig() []string {
+	return append([]string(nil), c.cfg.ServerSANs...)
+}
+
+// SetServerSANs validates and stores the extra names of the API's TLS leaf.
+//
+// The leaf itself is reissued by EnsureServerCert, which notices that a
+// configured name is missing from the certificate in service, so a running
+// server picks the new names up on its next handshake without a restart.
+func (c *CA) SetServerSANs(names []string) error {
+	sans, err := ParseSANs(names)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.ServerSANs = sans.all()
 	return c.saveConfig()
 }

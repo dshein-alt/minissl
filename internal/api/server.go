@@ -46,6 +46,7 @@ type Server struct {
 	mu        sync.Mutex
 	leaf      *tls.Certificate
 	leafCheck time.Time
+	cfgStamp  time.Time // mtime of config.json when the leaf was built
 	publicURL string
 	startedAt time.Time
 	httpAddr  string
@@ -180,7 +181,12 @@ func (s *Server) maintain(ctx context.Context) {
 func (s *Server) serverLeaf() (*tls.Certificate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.leaf != nil && time.Now().Before(s.leafCheck) {
+	// The leaf is cached for an hour, and the cache is dropped the moment the
+	// configuration changes under the server: `minissl ca san --add dns:ca.example`
+	// in another shell takes effect on the next handshake, without a restart.
+	stamp, stampErr := s.ca.ConfigStamp()
+	if s.leaf != nil && time.Now().Before(s.leafCheck) &&
+		(stampErr == nil && stamp.Equal(s.cfgStamp)) {
 		return s.leaf, nil
 	}
 	certPEM, keyPEM, err := s.ca.EnsureServerCert(30 * 24 * time.Hour)
@@ -193,6 +199,7 @@ func (s *Server) serverLeaf() (*tls.Certificate, error) {
 	}
 	s.leaf = &leaf
 	s.leafCheck = time.Now().Add(time.Hour)
+	s.cfgStamp = stamp
 	return s.leaf, nil
 }
 

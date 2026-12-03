@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -245,6 +246,8 @@ func runCA(args []string) int {
 		return runCAShow(rest)
 	case "key":
 		return runCAKey(rest)
+	case "san", "sans", "names":
+		return runCASan(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "minissl ca: unknown subcommand %q (want init, show or key)\n", sub)
 		return exitUsage
@@ -263,8 +266,10 @@ func runCAInit(args []string) int {
 		httpsAddr = fs.String("https", ca.DefaultHTTPSAddr, "HTTPS listen address")
 		token     = fs.String("token", "", "API token (default: generate a strong one)")
 		crlNext   = fs.String("crl-next-update", "168h", "how long a CRL stays valid")
+		serverSAN stringList
 		force     = fs.Bool("force", false, "replace an existing CA: the old root key, database and client material move to state/archive/<timestamp>/")
 	)
+	fs.Var(&serverSAN, "server-san", "name of the API's own TLS certificate, repeatable: dns:ca.example, ip:10.0.0.5 (the root CA certificate carries no hostnames; the leaf also gets localhost, the hostname and the public-url host)")
 	rest, err := parse(fs, args)
 	if err != nil {
 		return exitUsage
@@ -290,6 +295,7 @@ func runCAInit(args []string) int {
 		HTTPSAddr:  *httpsAddr,
 		Token:      *token,
 		CRLNextUpd: cu,
+		ServerSANs: serverSAN,
 		Force:      *force,
 	})
 	if err != nil {
@@ -311,6 +317,7 @@ func runCAInit(args []string) int {
 	fmt.Printf("  certificate  %s\n", filepath.Join(g.state, "ca", "ca.crt"))
 	fmt.Printf("  private key  %s (0600 — keep it offline in production)\n", filepath.Join(g.state, "ca", "ca.key"))
 	fmt.Printf("  API token    %s\n\n", c.Token())
+	printServerNames(c)
 	fmt.Println("next steps:")
 	fmt.Printf("  minissl serve --state %s\n", g.state)
 	fmt.Printf("  curl -fsS %s/ca.pem -o ca.pem   # distribute the root\n", strings.TrimRight(c.Config().PublicURL, "/"))
@@ -352,6 +359,11 @@ func runCAShow(args []string) int {
 	fmt.Printf("crl          number %d, updated %s, next %s, %d revoked%s\n",
 		info.Number, fmtTime(info.LastUpdate), fmtTime(info.NextUpdate), info.Revoked, staleMark(info.Stale))
 	fmt.Printf("certificates %d\n", len(certs))
+	if names, err := c.Get("server"); err == nil {
+		fmt.Printf("server names %s\n", strings.Join(names.Names(), ", "))
+		fmt.Printf("             (the API's own TLS leaf: the names clients verify at https://...:19443)")
+		fmt.Println()
+	}
 	cfg := c.Config()
 	fmt.Printf("public url   %s\n", cfg.PublicURL)
 	fmt.Printf("listeners    http %s, https %s\n", cfg.HTTPAddr, cfg.HTTPSAddr)
@@ -380,6 +392,123 @@ func runCAKey(args []string) int {
 	fmt.Fprintln(os.Stderr, "warning: copy it to an offline machine, then run `minissl ca init --force` here and keep this CA issuing only.")
 	os.Stdout.Write(raw)
 	return exitOK
+}
+
+// runCASan shows and edits the names of the API's own TLS certificate: the
+// FQDN and the address clients reach this server on. The root CA certificate
+// carries no hostnames, so this is where they belong.
+func runCASan(args []string) int {
+	fs := flag.NewFlagSet("ca san", flag.ContinueOnError)
+	g := &global{}
+	g.register(fs)
+	var add, set, remove stringList
+	fs.Var(&add, "add", "add a name, repeatable: dns:ca.example, ip:10.0.0.5")
+	fs.Var(&set, "set", "replace the configured names, repeatable")
+	fs.Var(&remove, "remove", "drop a configured name, repeatable")
+	if _, err := parse(fs, args); err != nil {
+		return exitUsage
+	}
+	c, err := g.open()
+	if err != nil {
+		return fail(err)
+	}
+
+	current := c.ServerSANsConfig()
+	if len(set) == 0 && len(add) == 0 && len(remove) == 0 {
+		if g.json {
+			printJSON(map[string]any{"configured": current, "leaf": leafNames(c)})
+			return exitOK
+		}
+		fmt.Printf("configured   %s\n", joinOr(current, "(none: only the automatic names)"))
+		printServerNames(c)
+		return exitOK
+	}
+
+	next := []string{}
+	if len(set) > 0 {
+		next = append(next, set...)
+	} else {
+		next = append(next, current...)
+	}
+	next = append(next, add...)
+	for _, r := range remove {
+		key := sanKey(r)
+		kept := next[:0]
+		for _, v := range next {
+			if sanKey(v) != key {
+				kept = append(kept, v)
+			}
+		}
+		next = kept
+	}
+
+	if err := c.SetServerSANs(next); err != nil {
+		return fail(err)
+	}
+	// Reissue the leaf now: EnsureServerCert sees a configured name missing
+	// from the certificate in service and signs a new one.
+	_, before, _, _ := c.Bundle("server")
+	certPEM, _, err := c.EnsureServerCert(0)
+	if err != nil {
+		return fail(err)
+	}
+	reissued := !bytes.Equal(before, certPEM)
+	if g.json {
+		printJSON(map[string]any{
+			"configured": c.ServerSANsConfig(),
+			"leaf":       leafNames(c),
+			"reissued":   reissued,
+		})
+		return exitOK
+	}
+	switch {
+	case reissued:
+		fmt.Println("server names updated, the API certificate was reissued")
+	case len(remove) > 0:
+		fmt.Println("server names updated; the certificate in service keeps the removed names until its next reissue")
+		fmt.Println("               (a leaf with an extra name is harmless; `minissl renew server` shrinks it now)")
+	default:
+		fmt.Println("server names updated; the certificate in service already covers them")
+	}
+	printServerNames(c)
+	fmt.Println("clients that already trust the root need no change: reload the new certificate at https://<name>:19443")
+	return exitOK
+}
+
+// leafNames returns the SANs of the server leaf, for JSON output.
+func leafNames(c *ca.CA) []string {
+	rec, err := c.Get("server")
+	if err != nil {
+		return nil
+	}
+	return rec.Names()
+}
+
+// sanKey normalises one SAN for comparison: "ca.example" and "dns:ca.example"
+// and "DNS:CA.example" all name the same subject alternative name.
+func sanKey(v string) string {
+	if s, err := ca.ParseSANs([]string{v}); err == nil && len(s.List()) == 1 {
+		return s.List()[0]
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+func joinOr(list []string, when string) string {
+	if len(list) == 0 {
+		return when
+	}
+	return strings.Join(list, ", ")
+}
+
+// printServerNames reports the names of the certificate the API serves.
+func printServerNames(c *ca.CA) {
+	rec, err := c.Get("server")
+	if err != nil {
+		return
+	}
+	fmt.Printf("  server names %s\n", strings.Join(rec.Names(), ", "))
+	fmt.Println("               (the API's own TLS leaf: what clients verify at https://<name>:19443;")
+	fmt.Println("                the root CA certificate carries no hostnames)")
 }
 
 // ---------------------------------------------------------------- issue
@@ -827,7 +956,9 @@ func runServe(args []string) int {
 		token     = fs.String("token", "", "API token (default: $MINISSL_TOKEN, then the stored token)")
 		publicURL = fs.String("public-url", "", "base URL clients reach this server on")
 		logLevel  = fs.String("log-level", "info", "debug, info, warn or error")
+		serverSAN stringList
 	)
+	fs.Var(&serverSAN, "server-san", "names of the API's own TLS certificate, replacing the stored ones: dns:ca.example, ip:10.0.0.5")
 	if _, err := parse(fs, args); err != nil {
 		return exitUsage
 	}
@@ -838,6 +969,11 @@ func runServe(args []string) int {
 
 	if *publicURL != "" {
 		if err := c.SetPublicURL(*publicURL); err != nil {
+			return fail(err)
+		}
+	}
+	if len(serverSAN) > 0 {
+		if err := c.SetServerSANs(serverSAN); err != nil {
 			return fail(err)
 		}
 	}
@@ -951,6 +1087,7 @@ usage:
   minissl ca init                 create a root CA in the state directory
   minissl ca show                 show the root CA, the CRL and the configuration
   minissl ca key                  print the root private key (to move it offline)
+  minissl ca san                  names of the API's own TLS certificate (--add, --set, --remove)
   minissl issue <id> --san ...    issue a certificate (key, cert, chain in state/clients/<id>)
   minissl revoke <id>             revoke a certificate and publish a new CRL
   minissl unrevoke <id>           remove a certificate from the CRL

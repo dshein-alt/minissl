@@ -116,6 +116,11 @@ type InitOptions struct {
 	HTTPSAddr  string
 	Token      string
 	CRLNextUpd time.Duration
+	// ServerSANs are the extra names of the API's own TLS leaf: the FQDN and
+	// the address clients reach this server on ("dns:ca.example", "ip:10.0.0.5").
+	// The root CA certificate carries no hostnames: a TLS client never matches
+	// a trust anchor against a name.
+	ServerSANs []string
 	Force      bool
 }
 
@@ -170,6 +175,13 @@ func Init(dir string, opt InitOptions) (*CA, error) {
 	}
 	if opt.CRLNextUpd > 0 {
 		cfg.CRLNextUpdateHours = int(opt.CRLNextUpd / time.Hour)
+	}
+	if len(opt.ServerSANs) > 0 {
+		sans, err := ParseSANs(opt.ServerSANs)
+		if err != nil {
+			return nil, err
+		}
+		cfg.ServerSANs = sans.all()
 	}
 	if cfg.Token == "" {
 		tok, err := NewToken()

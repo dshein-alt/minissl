@@ -77,6 +77,18 @@ note "root SHA-256 $(openssl x509 -in "$WORK/ca.pem" -noout -fingerprint -sha256
 curl -fsS --cacert "$WORK/ca.pem" "https://127.0.0.1:$HTTPS_PORT/healthz" >/dev/null \
   && ok "HTTPS verifies against the installed root" || bad "HTTPS did not verify against ca.pem"
 
+step "3b. the names of the API's own certificate"
+"${M[@]}" ca san --add dns:minissl.test --add ip:127.0.0.1 >"$WORK/san.log" 2>&1 \
+  && ok "ca san --add accepted" || { bad "ca san --add failed"; cat "$WORK/san.log"; }
+curl -fsS --cacert "$WORK/ca.pem" --resolve minissl.test:19443:127.0.0.1 \
+  "https://minissl.test:19443/healthz" >/dev/null \
+  && ok "a running server serves the new name, no restart" \
+  || bad "the configured FQDN is not served by the running API"
+openssl x509 -in "$STATE/server/cert.pem" -noout -text | grep -q "minissl.test" \
+  && ok "the server leaf carries the configured FQDN" || bad "the server leaf lacks the FQDN"
+openssl x509 -in "$STATE/server/cert.pem" -noout -text | grep -q "CA:TRUE" \
+  && bad "the server leaf is a CA certificate" || ok "the server leaf is a leaf"
+
 # ------------------------------------------------------------------ 4. issue
 step "4. issue a certificate from the CLI"
 if "${M[@]}" issue api.local --san dns:api.local --san ip:127.0.0.1 --lifetime 30d >"$WORK/issue.log" 2>&1; then

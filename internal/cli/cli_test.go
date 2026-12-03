@@ -159,6 +159,47 @@ func TestRunFlow(t *testing.T) {
 	}
 }
 
+// TestCAServerNames covers the names of the API's own TLS certificate: the
+// FQDN and the address clients reach the server on.
+func TestCAServerNames(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	run := func(args ...string) (int, string) {
+		return capture(t, func() int { return Run(append([]string{"--state", state}, args...)) })
+	}
+
+	if code, out := run("ca", "init", "--server-san", "dns:ca.example"); code != exitOK {
+		t.Fatalf("ca init = %d\n%s", code, out)
+	}
+	if code, out := run("ca", "san"); code != exitOK || !strings.Contains(out, "dns:ca.example") {
+		t.Errorf("ca san = %d\n%s", code, out)
+	}
+	if code, out := run("ca", "san", "--add", "ip:10.88.13.52"); code != exitOK || !strings.Contains(out, "reissued") {
+		t.Errorf("ca san --add = %d\n%s", code, out)
+	}
+	if code, out := run("--json", "ca", "san"); code != exitOK || !strings.Contains(out, "10.88.13.52") {
+		t.Errorf("ca san --json = %d\n%s", code, out)
+	}
+	// Adding the same name again changes nothing.
+	if code, out := run("ca", "san", "--add", "ip:10.88.13.52"); code != exitOK || !strings.Contains(out, "already covers them") {
+		t.Errorf("idempotent add = %d\n%s", code, out)
+	}
+	// Removing drops it from the configuration; the leaf in service keeps it
+	// until its next reissue, and says so.
+	if code, out := run("ca", "san", "--remove", "10.88.13.52"); code != exitOK || !strings.Contains(out, "until its next reissue") {
+		t.Errorf("ca san --remove = %d\n%s", code, out)
+	}
+	if code, out := run("--json", "ca", "san"); code != exitOK || strings.Contains(out, `\"configured\": [^]]*10.88.13.52`) {
+		t.Errorf("the removed name is still configured = %d\n%s", code, out)
+	}
+	// --set replaces the whole list, and a bad name is refused.
+	if code, out := run("ca", "san", "--set", "dns:only.example"); code != exitOK || !strings.Contains(out, "dns:only.example") {
+		t.Errorf("ca san --set = %d\n%s", code, out)
+	}
+	if code, _ := run("ca", "san", "--add", "ip:nope"); code != exitError {
+		t.Errorf("ca san with a bad name = %d, want %d", code, exitError)
+	}
+}
+
 func TestDefaultStateDir(t *testing.T) {
 	t.Setenv("MINISSL_STATE", filepath.Join(t.TempDir(), "from-env"))
 	if got := defaultStateDir(); !strings.HasSuffix(got, "from-env") {

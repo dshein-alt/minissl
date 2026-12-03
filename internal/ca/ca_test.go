@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -520,6 +521,74 @@ func TestServerLeafVerifiesAgainstTheRoot(t *testing.T) {
 	}
 }
 
+func TestServerSANsAreConfigurable(t *testing.T) {
+	dir := t.TempDir()
+	c, err := ca.Init(dir, ca.InitOptions{
+		PublicURL:  "http://ca.internal:19080",
+		ServerSANs: []string{"dns:beta.example.ru", "ip:10.88.13.52"},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	certPEM, _, err := c.EnsureServerCert(0)
+	if err != nil {
+		t.Fatalf("EnsureServerCert: %v", err)
+	}
+	leaf := parseCert(t, certPEM)
+	if !hasString(leaf.DNSNames, "beta.example.ru") {
+		t.Errorf("the configured FQDN is missing from the leaf SANs %v", leaf.DNSNames)
+	}
+	if !hasIP(leaf.IPAddresses, "10.88.13.52") {
+		t.Errorf("the configured address is missing from the leaf SANs %v", leaf.IPAddresses)
+	}
+	// The automatic names stay: localhost and the loopback pair must keep working.
+	if !hasString(leaf.DNSNames, "localhost") {
+		t.Errorf("localhost disappeared from %v", leaf.DNSNames)
+	}
+	if !hasIP(leaf.IPAddresses, "127.0.0.1") {
+		t.Errorf("127.0.0.1 disappeared from %v", leaf.IPAddresses)
+	}
+
+	// Adding an address has to reissue the leaf: the reuse check compares
+	// addresses, not only DNS names.
+	before, err := c.Get("server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetServerSANs(append(c.ServerSANsConfig(), "ip:10.88.13.60")); err != nil {
+		t.Fatalf("SetServerSANs: %v", err)
+	}
+	freshPEM, _, err := c.EnsureServerCert(0)
+	if err != nil {
+		t.Fatalf("EnsureServerCert after adding an address: %v", err)
+	}
+	fresh := parseCert(t, freshPEM)
+	if !hasIP(fresh.IPAddresses, "10.88.13.60") {
+		t.Errorf("the new address is missing from %v", fresh.IPAddresses)
+	}
+	after, err := c.Get("server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Serial == before.Serial {
+		t.Error("adding an IP SAN did not reissue the server leaf")
+	}
+
+	// A second call with nothing new must not churn the certificate.
+	samePEM, _, err := c.EnsureServerCert(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytesEqual(samePEM, freshPEM) {
+		t.Error("EnsureServerCert reissued a leaf that already covers the names")
+	}
+
+	if _, err := ca.Init(t.TempDir(), ca.InitOptions{ServerSANs: []string{"ip:not-an-ip"}}); err == nil {
+		t.Error("Init accepted an invalid server name")
+	}
+}
+
 func TestTokenManagement(t *testing.T) {
 	dir := t.TempDir()
 	c, err := ca.Init(dir, ca.InitOptions{})
@@ -566,6 +635,28 @@ func derOf(t *testing.T, block []byte) []byte {
 		t.Fatalf("not PEM: %q", block)
 	}
 	return blk.Bytes
+}
+
+func hasIP(list []net.IP, want string) bool {
+	for _, v := range list {
+		if v.Equal(net.ParseIP(want)) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCert(t *testing.T, certPEM []byte) *x509.Certificate {
+	t.Helper()
+	blk, _ := pem.Decode(certPEM)
+	if blk == nil {
+		t.Fatal("not PEM")
+	}
+	crt, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatalf("parse certificate: %v", err)
+	}
+	return crt
 }
 
 func hasString(list []string, want string) bool {

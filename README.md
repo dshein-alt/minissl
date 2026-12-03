@@ -168,6 +168,7 @@ Every command accepts `--state DIR` (before or after the command name) and
 | `ca init` | create the root CA, the CRL and the server leaf |
 | `ca show` | root fingerprint and validity, CRL state, listener addresses |
 | `ca key` | print the root private key, to move it to an offline machine |
+| `ca san` | show and edit the names of the API's own TLS certificate |
 | `issue <id>` | generate a key pair, sign a leaf, store the bundle |
 | `revoke <id>` | put the serial on the CRL, publish a new CRL |
 | `unrevoke <id>` | take the serial off the CRL again |
@@ -182,13 +183,15 @@ Every command accepts `--state DIR` (before or after the command name) and
 Useful flags:
 
 ```
-ca init   --cn NAME --lifetime 3650d --public-url URL --http ADDR --https ADDR
-          --token T --crl-next-update 168h --force
+ca init   --cn NAME --lifetime 3650d --public-url URL --server-san NAME
+          --http ADDR --https ADDR --token T --crl-next-update 168h --force
+ca san    --add NAME --set NAME --remove NAME   (repeatable; no flag = show)
 issue     --san dns:api.local --san ip:127.0.0.1 --cn NAME --lifetime 825d
           --out DIR --print-key
 revoke    --reason keyCompromise
 renew     --lifetime 825d
-serve     --http ADDR --https ADDR --token T --public-url URL --log-level info
+serve     --http ADDR --https ADDR --token T --public-url URL --server-san NAME
+          --log-level info
 ```
 
 Subject alternative names are `dns:x`, `ip:x`, `email:x`, `uri:x`; a bare
@@ -325,15 +328,53 @@ half-written database.
 | `leaf_lifetime_days` | `825` | default leaf validity (the limit Apple enforces) |
 | `crl_next_update_hours` | `168` | how long a published CRL stays valid |
 | `root_cn` | `minissl Local Root CA` | root common name |
+| `server_sans` | (empty) | extra names of the API's own TLS certificate, `dns:x` / `ip:y` |
 
 Precedence: flag, then environment (`MINISSL_TOKEN`, `MINISSL_STATE`), then
 `config.json`, then the default. The server re-reads the token from disk on
 every authenticated request, so `minissl token --rotate` takes effect without a
 restart.
 
-The server leaf covers `localhost`, `127.0.0.1`, `::1`, the machine hostname
-and the host in `public_url`. It is reissued automatically when it is missing,
-revoked, expiring within 30 days, or when a new name appears.
+### Which certificate carries which names
+
+A **root CA certificate carries no hostnames**. A TLS client never matches a
+trust anchor against a name — the root is matched by signature and by chain
+only, so a SAN on a root certificate is meaningless for verification. The
+certificate that has to carry your FQDN and address is the **server leaf**: the
+one the API serves on `https://<host>:19443`, listed as `server` by
+`minissl list`.
+
+By default it covers `localhost`, `127.0.0.1`, `::1`, the machine hostname
+(short and `.local`) and the host in `public_url`. Add the names your clients
+actually type:
+
+```sh
+minissl ca init --public-url https://ca.example:19443                 --server-san dns:ca.example --server-san ip:10.88.13.52
+
+# or on an existing installation; the leaf is reissued immediately
+minissl ca san --add dns:ca.example --add ip:10.88.13.52
+minissl ca san                       # show the configured and the served names
+minissl ca san --set dns:ca.example  # replace the list
+minissl ca san --remove ip:10.88.13.52
+minissl serve --server-san dns:ca.example --server-san ip:10.88.13.52
+```
+
+The leaf is reissued automatically when it is missing, revoked, expiring within
+30 days, or when a name that is configured is absent from the certificate in
+service — for DNS names and for addresses alike. Removing a name shrinks the
+configuration; the certificate in service keeps the old names until its next
+reissue (`minissl renew server` forces one), which is harmless: an extra name
+on a leaf is not a security problem, a missing one is.
+
+Verify what a client will see:
+
+```sh
+openssl x509 -in state/server/cert.pem -noout -text | grep -A1 "Subject Alternative Name"
+curl --cacert ca.pem https://ca.example:19443/healthz
+```
+
+Issued client certificates take their names from `--san` at issue time and are
+unaffected by `server_sans`.
 
 Crypto defaults: ECDSA P-256, SHA-256, TLS 1.2+, serial numbers from a
 monotonic counter, leaves with `ServerAuth`+`ClientAuth` extended key usage and
