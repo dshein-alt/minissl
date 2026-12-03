@@ -1,0 +1,7 @@
+/minissl
+/minissl.exe
+/state/
+/tmp/
+*.pem
+!testdata/**/*.pem
+coverage.out
