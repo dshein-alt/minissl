@@ -1,0 +1,54 @@
+{
+  "_readme": [
+    "Example of the state/config.json that `minissl ca init` writes for one CA installation.",
+    "",
+    "Use it as a starting point, next to a fresh state directory:",
+    "    mkdir -p state && cp config.json.example state/config.json",
+    "    $EDITOR state/config.json",
+    "    minissl ca init          # honours what is configured here",
+    "    minissl serve",
+    "",
+    "On an existing installation, `minissl ca init` keeps the file it finds and only",
+    "overwrites the values given as flags, so pre-editing config.json is the way to",
+    "set the names, ports and lifetimes of a CA before its root key is created.",
+    "",
+    "Every key is optional: a missing key falls back to the default shown here.",
+    "Precedence: command line flag, then $MINISSL_TOKEN / $MINISSL_STATE, then this",
+    "file, then the built-in default. `minissl ca show` prints the effective values.",
+    "",
+    "Keys that start with an underscore are comments: miniSSL ignores them."
+  ],
+
+  "_comment_token": "The API bearer token. Keep it secret: anyone holding it can mint certificates your clients trust and can read the keys the API returns. Leave it empty and `ca init` generates a strong one, printed once and stored. Rotate with `minissl token --rotate`; a running server picks the new value up without a restart.",
+  "token": "",
+
+  "_comment_public_url": "The base URL clients reach this server on. It is baked into the CRL Distribution Point of every certificate issued from now on, and its host is added to the server certificate's names. Change it and re-issue certificates: the point is already written into the ones you issued.",
+  "public_url": "http://ca.internal:19080",
+
+  "_comment_http_addr": "The plain HTTP listener: /ca.pem, /crl.pem, /healthz and the token-authenticated /v1 API.",
+  "http_addr": ":19080",
+
+  "_comment_https_addr": "The HTTPS listener, served with a certificate signed by this very CA, so a client that installed ca.pem verifies the API with no extra flags.",
+  "https_addr": ":19443",
+
+  "_comment_root_lifetime_days": "How long the root certificate is valid. Long, because re-trusting a new root on every machine is the expensive part.",
+  "root_lifetime_days": 3650,
+
+  "_comment_leaf_lifetime_days": "The default lifetime of an issued certificate, used when a request asks for none. 825 days is the limit Apple enforces on TLS server certificates.",
+  "leaf_lifetime_days": 825,
+
+  "_comment_crl_next_update_hours": "How long a published CRL stays valid. The server regenerates the list on every revocation and on an hourly timer, so it never serves a stale one; clients fetch it from <public_url>/crl.pem.",
+  "crl_next_update_hours": 168,
+
+  "_comment_root_cn": "The common name of the root certificate, the name that shows up in the trust store of every machine that installed it.",
+  "root_cn": "miniSSL Local Root CA",
+
+  "_comment_server_sans": "Extra names of the API's own TLS certificate: the FQDNs and addresses clients type into a URL, in the dns:x / ip:y form. The root CA certificate carries no hostnames at all, so this is where beta-clickhouse.example.ru and 10.88.13.52 belong. localhost, 127.0.0.1, ::1, the machine hostname and the public_url host are added automatically. Edit live with `minissl ca san --add dns:ca.example --add ip:10.0.0.5`.",
+  "server_sans": [
+    "dns:ca.example.internal",
+    "ip:10.0.0.5"
+  ],
+
+  "_comment_created_at": "Written by `ca init`; nothing to set here.",
+  "created_at": "2026-12-03T11:15:18Z"
+}

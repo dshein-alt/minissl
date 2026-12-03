@@ -259,13 +259,17 @@ func runCAInit(args []string) int {
 	g := &global{}
 	g.register(fs)
 	var (
+		// The defaults are deliberately empty: a flag that was not given must
+		// not overwrite a value that config.json already carries. The built-in
+		// default of each setting is applied by the ca package, and is named in
+		// the help text below.
 		cn        = fs.String("cn", "", "common name of the root certificate (default: minissl Local Root CA)")
-		lifetime  = fs.String("lifetime", "3650d", "root certificate lifetime, e.g. 3650d")
-		publicURL = fs.String("public-url", ca.DefaultPublicURL, "base URL clients reach this server on (baked into the CRL Distribution Point)")
-		httpAddr  = fs.String("http", ca.DefaultHTTPAddr, "HTTP listen address")
-		httpsAddr = fs.String("https", ca.DefaultHTTPSAddr, "HTTPS listen address")
+		lifetime  = fs.String("lifetime", "", "root certificate lifetime, e.g. 3650d (default: 3650d)")
+		publicURL = fs.String("public-url", "", "base URL clients reach this server on, e.g. https://ca.example:19443 (default: http://localhost:19080)")
+		httpAddr  = fs.String("http", "", "HTTP listen address (default: :19080)")
+		httpsAddr = fs.String("https", "", "HTTPS listen address (default: :19443)")
 		token     = fs.String("token", "", "API token (default: generate a strong one)")
-		crlNext   = fs.String("crl-next-update", "168h", "how long a CRL stays valid")
+		crlNext   = fs.String("crl-next-update", "", "how long a CRL stays valid (default: 168h)")
 		serverSAN stringList
 		force     = fs.Bool("force", false, "replace an existing CA: the old root key, database and client material move to state/archive/<timestamp>/")
 	)
@@ -278,13 +282,17 @@ func runCAInit(args []string) int {
 		fmt.Fprintf(os.Stderr, "minissl ca init: unexpected argument %q\n", rest[0])
 		return exitUsage
 	}
-	lt, err := ca.ParseDuration(*lifetime)
-	if err != nil {
-		return fail(err)
+	// An unset flag stays zero, which means "use what config.json says".
+	var lt, cu time.Duration
+	if strings.TrimSpace(*lifetime) != "" {
+		if lt, err = ca.ParseDuration(*lifetime); err != nil {
+			return fail(err)
+		}
 	}
-	cu, err := ca.ParseDuration(*crlNext)
-	if err != nil {
-		return fail(err)
+	if strings.TrimSpace(*crlNext) != "" {
+		if cu, err = ca.ParseDuration(*crlNext); err != nil {
+			return fail(err)
+		}
 	}
 
 	c, err := ca.Init(g.state, ca.InitOptions{

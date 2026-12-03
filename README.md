@@ -299,7 +299,7 @@ state/
   server/              the API's own TLS leaf, signed by this CA
   crl.pem  crl.der     the current CRL
   db.json              the certificate database (index.txt of a classic mini-CA)
-  config.json          public URL, ports, lifetimes, API token (mode 0600)
+  config.json          public URL, ports, lifetimes, server names, API token (0600)
   archive/<timestamp>/  material of a CA replaced with --force
   state.lock           flock over the whole directory
 ```
@@ -331,7 +331,29 @@ half-written database.
 | `server_sans` | (empty) | extra names of the API's own TLS certificate, `dns:x` / `ip:y` |
 
 Precedence: flag, then environment (`MINISSL_TOKEN`, `MINISSL_STATE`), then
-`config.json`, then the default. The server re-reads the token from disk on
+`config.json`, then the default.
+
+### Starting from config.json.example
+
+The repository ships a documented `config.json.example`: every setting, its
+default, and what it changes. Start an installation from it:
+
+```sh
+mkdir -p state && cp config.json.example state/config.json
+$EDITOR state/config.json          # names, ports, lifetimes, root CN
+minissl ca init                    # honours what is configured there
+minissl ca show                    # the effective values
+```
+
+`ca init` keeps the `config.json` it finds and overwrites only the values you
+pass as flags — the flags of `ca init` default to "not set" for exactly this
+reason — so pre-editing the file is how you fix the names, ports and lifetimes
+of a CA before its root key is created. Keys that start with `_` are comments
+and are ignored, which is what lets the example document itself.
+
+A test keeps the example honest: every key it documents has to be a real
+setting of the configuration, so a renamed option fails the build instead of
+surprising you in a deployment. The server re-reads the token from disk on
 every authenticated request, so `minissl token --rotate` takes effect without a
 restart.
 
@@ -422,6 +444,7 @@ Deliberately out of scope, to stay small:
 
 ```
 cmd/minissl/         the binary
+config.json.example  a documented starting point for state/config.json
 internal/ca/         the CA: root, issuance, revocation, CRL, state, locking
 internal/api/        the HTTP/HTTPS API: routing, auth, handlers
 internal/cli/        the command line: flags, commands, output
