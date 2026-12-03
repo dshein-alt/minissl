@@ -2,11 +2,11 @@
   <img src="logo.png" alt="minissl logo" width="180" height="180">
 </div>
 
-<h1 align="center">minissl</h1>
+<h1 align="center">miniSSL</h1>
 
 > # ⚠️ Not for production
 >
-> **minissl is a development and testing tool. It is not a security product and
+> **miniSSL is a development and testing tool. It is not a security product and
 > must not be used in production, in anything that handles real traffic, real
 > users, real data or real secrets, or in any real security deployment.**
 >
