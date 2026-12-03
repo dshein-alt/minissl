@@ -148,12 +148,57 @@ Per-application, without touching the system store:
 | client | how |
 |---|---|
 | `curl` | `--cacert ca.pem` |
-| nginx / Apache | `ssl_client_certificate` / `SSLCACertificateFile` |
+| nginx / Apache | see [nginx](#nginx) below |
+| Apache | `SSLCertificateFile` / `SSLCertificateKeyFile`, `SSLCACertificateFile` for clients |
 | Go | `RootCAs: x509.NewCertPool()` + `AppendCertsFromPEM` |
 | Python `requests` | `verify="ca.pem"` |
 | OpenSSL CLI | `-CAfile ca.pem` |
 | Node | `NODE_EXTRA_CA_CERTS=/path/ca.pem` |
 | Java | `keytool -importcert -keystore cacerts -file ca.pem` |
+
+### nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name db.internal;
+
+    ssl_certificate     /etc/miniSSL/clients/db.local/cert.pem;   # the leaf
+    ssl_certificate_key /etc/miniSSL/clients/db.local/key.pem;    # its key
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+}
+```
+
+Use `cert.pem`, **not** `chain.pem`: a TLS server must not send its own trust
+anchor (RFC 8446 section 4.4.2), the client already has the root, and miniSSL
+has no intermediate CAs, so a leaf is a complete chain. `chain.pem` — leaf plus
+root in one file — is for clients that want the whole chain in one place: Go's
+`tls.X509KeyPair`, Java keystores, `openssl s_server -cert`.
+
+Points that bite:
+
+- issue the certificate for the name clients use (`--san dns:db.internal
+  --san ip:10.0.0.11`), not for `localhost`;
+- copy `cert.pem` and `key.pem` to the nginx host — the state directory lives on
+  the CA machine; keep the key mode `0600`, root-owned, outside the document
+  root (nginx reads it once at startup, so permissions are enough);
+- nginx caches the certificate when it loads its configuration, so after
+  `minissl renew db.local` run `systemctl reload nginx`;
+- keys are unencrypted PKCS#8, which nginx accepts: no `ssl_password_file`, and
+  no `ssl_dhparam` because the keys are ECDSA.
+
+For client certificates, the CA certificate and the CRL go in the server block:
+
+```nginx
+ssl_client_certificate /etc/miniSSL/ca/ca.crt;
+ssl_verify_client      on;
+ssl_crl                /etc/miniSSL/crl.pem;   # revocation of CLIENT certificates
+```
+
+`ssl_crl` applies to client verification only: nginx does not check the CRL of
+its own server certificate, and neither do browsers.
 
 Revocation checking is opt-in per client — see
 [Revocation and the CRL](#revocation-and-the-crl).
