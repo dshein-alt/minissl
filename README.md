@@ -1,4 +1,8 @@
-# minissl
+<div align="center">
+  <img src="logo.png" alt="minissl logo" width="180" height="180">
+</div>
+
+<h1 align="center">minissl</h1>
 
 > # ⚠️ Not for production
 >
@@ -333,8 +337,8 @@ a root that cannot mint intermediate CAs (`pathLenConstraint 0`).
 
 ## Security notes
 
-The [disclaimer at the top of this file](#minissl) is the summary; these are the
-details behind it.
+The disclaimer at the top of this file is the summary; these are the details
+behind it.
 
 - **The API returns private keys.** Keys are generated server-side so a client
   only needs the token — convenient for test environments, and the opposite of
