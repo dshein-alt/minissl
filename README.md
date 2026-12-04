@@ -340,6 +340,21 @@ under 720px, 44px tap targets, 16px inputs so a phone does not zoom the field.
 | `/crl` | CRL number, validity, staleness, the revoked serials, a refresh button |
 | `/status` | version, uptime, listeners, configuration (token redacted), endpoint list |
 
+### Screenshots
+
+| Overview | Certificate list |
+|---|---|
+| [![miniSSL overview with root CA, certificate counts, and CRL status](docs/screenshots/overview.png)](docs/screenshots/overview.png) | [![Certificate list with active, expiring, and revoked sample certificates](docs/screenshots/certificates.png)](docs/screenshots/certificates.png) |
+
+| Issue a certificate | Certificate revocation list |
+|---|---|
+| [![Issue form filled in with a sample certificate name and lifetime](docs/screenshots/issue.png)](docs/screenshots/issue.png) | [![CRL page showing one revoked sample certificate](docs/screenshots/crl.png)](docs/screenshots/crl.png) |
+
+Firefox trusts this demo app over HTTPS after importing the miniSSL demo root.
+The browser’s certificate viewer shows the app certificate and its issuing root.
+
+[![Demo app over HTTPS next to the Firefox certificate viewer showing Demo App and miniSSL Demo Root](docs/screenshots/trusted-app.png)](docs/screenshots/trusted-app.png)
+
 ### Logging in
 
 A page with no scripts cannot set an `Authorization` header, so the login form
