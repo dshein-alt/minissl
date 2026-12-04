@@ -42,7 +42,7 @@ need curl; need openssl; need python3
 # minissl.test, and every check would fail on the way to the server. The bypass
 # is NO_PROXY, so the script names the hosts it owns in it; anything already set
 # is kept.
-NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,minissl.test,api.local,db.local,web.local,odd.local"
+NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,minissl.test,api.local,db.local,web.local,odd.local,mcp.local"
 no_proxy="$NO_PROXY"
 export NO_PROXY no_proxy
 
@@ -326,6 +326,194 @@ form_of "/certs" "/logout"
 curl -s -o /dev/null -b "$JAR" -c "$JAR" -X POST --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" "$UI/logout"
 curl -fsS -b "$JAR" "$UI/certs" | grep -q "Log in" && ok "logout ends the session" || bad "the session survived logout"
 
+# ------------------------------------------------------------------ 6c. MCP
+step "6c. the MCP endpoint"
+# One POST per message, one JSON object per answer, the same bearer token as the
+# REST API. The two revisions are checked as two clients use them: the modern one
+# calls a tool straight away, the legacy one shakes hands first.
+MCP_HTTP="http://127.0.0.1:$HTTP_PORT/v1/mcp"
+MCP_HTTPS="https://127.0.0.1:$HTTPS_PORT/v1/mcp"
+
+# mcp_body ID METHOD PARAMS prints one modern request: the per-request metadata
+# the revision carries in params._meta, plus the members the tool takes.
+mcp_body() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+mid, method, params = sys.argv[1], sys.argv[2], sys.argv[3]
+p = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+               "io.modelcontextprotocol/clientCapabilities": {}}}
+if params:
+    p.update(json.loads(params))
+print(json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": p}))
+PY
+}
+
+# mcp METHOD BODY [NAME] [URL] posts one modern request and prints the answer.
+mcp() {
+  local method="$1" body="$2" name="${3:-}" url="${4:-$MCP_HTTP}"
+  local -a tls=()
+  [[ "$url" == https* ]] && tls=(--cacert "$WORK/ca.pem")
+  local -a mirror=()
+  [[ -n "$name" ]] && mirror=(-H "Mcp-Name: $name")
+  curl -sS --max-time 30 "${tls[@]}" -X POST "$url" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'Content-Type: application/json' \
+    -H 'MCP-Protocol-Version: 2026-07-28' \
+    -H "Mcp-Method: $method" "${mirror[@]}" \
+    --data-binary "$body"
+}
+
+# mcp_code METHOD [EXTRA CURL ARGS...] prints the HTTP status of one request.
+mcp_code() {
+  local method="$1"; shift
+  curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'Content-Type: application/json' \
+    -H 'MCP-Protocol-Version: 2026-07-28' \
+    -H "Mcp-Method: $method" "$@"
+}
+
+DISCOVERY=$(mcp "server/discover" "$(mcp_body disc-1 server/discover '')")
+echo "$DISCOVERY" | json "'2026-07-28' in d['result']['supportedVersions']" | grep -q True \
+  && ok "server/discover offers the modern revision" || bad "discovery: $DISCOVERY"
+echo "$DISCOVERY" | json "'2025-11-25' in d['result']['supportedVersions']" | grep -q True \
+  && ok "and the initialize-era revision" || bad "discovery: $DISCOVERY"
+echo "$DISCOVERY" | json "d['result']['_meta']['io.modelcontextprotocol/serverInfo']['name']" \
+  | grep -q minissl && ok "discovery names the server" || bad "discovery: $DISCOVERY"
+
+TOOLS=$(mcp "tools/list" "$(mcp_body list-1 tools/list '')")
+echo "$TOOLS" | json "len(d['result']['tools'])" | grep -q '^9$' \
+  && ok "tools/list answers on a fresh endpoint with the nine tools" || bad "tools/list: $(echo "$TOOLS" | head -c 200)"
+for tool in ca_status artifact_get cert_list cert_get cert_issue cert_renew cert_revoke cert_unrevoke crl_refresh; do
+  echo "$TOOLS" | json "[t['name'] for t in d['result']['tools']]" | grep -q "$tool" \
+    && ok "  $tool" || bad "the endpoint does not advertise $tool"
+done
+
+# A tool call mirrors its name in a header, and the body has to agree with it.
+STATUS=$(mcp_code "tools/call" -H 'Mcp-Name: cert_list' --data-binary "$(mcp_body call-1 tools/call '{"name":"ca_status"}')")
+[[ "$STATUS" == "400" ]] && ok "a tool call whose Mcp-Name disagrees is refused (400)" \
+  || bad "a mismatched Mcp-Name returned $STATUS, want 400"
+STATUS=$(mcp_code "tools/list" -H 'Origin: https://evil.example' --data-binary "$(mcp_body list-2 tools/list '')")
+[[ "$STATUS" == "403" ]] && ok "a foreign Origin is refused (403)" || bad "Origin check returned $STATUS, want 403"
+STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$MCP_HTTP")
+[[ "$STATUS" == "405" ]] && ok "GET /v1/mcp is refused (405)" || bad "GET /v1/mcp returned $STATUS, want 405"
+STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' --data-binary '{}')
+[[ "$STATUS" == "401" ]] && ok "an unauthenticated MCP call is refused (401)" || bad "no-token call returned $STATUS, want 401"
+
+# The initialize-era client, over TLS, with ca.pem as the only trust anchor.
+LEGISH=(-sS --max-time 20 --cacert "$WORK/ca.pem" -X POST "$MCP_HTTPS" -H "Authorization: Bearer $TOKEN"
+        -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json')
+INIT=$(curl "${LEGISH[@]}" --data-binary '{"jsonrpc":"2.0","id":"init-1","method":"initialize",
+  "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}')
+echo "$INIT" | json "d['result']['protocolVersion']" | grep -q '2025-11-25' \
+  && ok "initialize negotiates 2025-11-25 over HTTPS" || bad "initialize: $INIT"
+CODE=$(curl "${LEGISH[@]}" -o /dev/null -w '%{http_code}' --data-binary \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}')
+[[ "$CODE" == "202" ]] && ok "notifications/initialized is accepted (202)" || bad "initialized returned $CODE"
+LEGTOOLS=$(curl "${LEGISH[@]}" -H 'MCP-Protocol-Version: 2025-11-25' \
+  --data-binary '{"jsonrpc":"2.0","id":"list-1","method":"tools/list"}')
+echo "$LEGTOOLS" | json "len(d['result']['tools'])" | grep -q '^9$' \
+  && ok "the legacy client lists the same nine tools" || bad "legacy tools/list: $LEGTOOLS"
+LEGSTATUS=$(curl "${LEGISH[@]}" -H 'MCP-Protocol-Version: 2025-11-25' --data-binary \
+  '{"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"ca_status"}}')
+echo "$LEGSTATUS" | json "d['result']['structuredContent']['root']['subject']" | grep -q "e2e Local Root CA" \
+  && ok "ca_status answers over the legacy wire" || bad "legacy ca_status: $LEGSTATUS"
+CODE=$(curl "${LEGISH[@]}" -o /dev/null -w '%{http_code}' \
+  --data-binary '{"jsonrpc":"2.0","id":"list-2","method":"tools/list"}')
+[[ "$CODE" == "400" ]] && ok "a legacy POST without the version header is refused (400)" \
+  || bad "a legacy POST with no version returned $CODE, want 400"
+
+# Issue a leaf over MCP, with no key in the answer, and verify it as a client
+# would: the served PEM against the served root, by openssl.
+ISSUED=$(mcp "tools/call" "$(mcp_body call-2 tools/call '{"name":"cert_issue","arguments":{"id":"mcp.local","sans":["dns:mcp.local","ip:127.0.0.1"],"lifetime":"30d","include":["cert","chain","ca"]}}')" cert_issue)
+echo "$ISSUED" | json "'key_pem' in d['result']['structuredContent']" | grep -q False \
+  && ok "issuing over MCP served no private key" || bad "issuing served a key: $(echo "$ISSUED" | head -c 200)"
+echo "$ISSUED" | json "d['result']['structuredContent']['cert']['id']" | grep -q mcp.local \
+  && ok "the tool returned the record" || bad "issue: $ISSUED"
+echo "$ISSUED" | json "d['result']['structuredContent']['cert_pem']" | tr -d '\r' > "$WORK/mcp.pem"
+echo "$ISSUED" | json "d['result']['structuredContent']['ca_pem']" | tr -d '\r' > "$WORK/mcp-ca.pem"
+MCP_SERIAL=$(echo "$ISSUED" | json "d['result']['structuredContent']['cert']['serial']")
+[[ "$(openssl x509 -in "$WORK/mcp-ca.pem" -noout -fingerprint 2>/dev/null)" == \
+     "$(openssl x509 -in "$WORK/ca.pem" -noout -fingerprint)" ]] \
+  && ok "the tool served the same root as /ca.pem" || bad "the tool served a different root"
+openssl verify -CAfile "$WORK/ca.pem" "$WORK/mcp.pem" >/dev/null \
+  && ok "openssl verifies the MCP-issued leaf against the root" || bad "the MCP-issued leaf does not verify"
+WITHKEY=$(mcp "tools/call" "$(mcp_body call-3 tools/call '{"name":"cert_get","arguments":{"id":"mcp.local","include":["cert","key"]}}')" cert_get)
+echo "$WITHKEY" | json "d['result']['structuredContent']['key_pem']" | grep -q "PRIVATE KEY" \
+  && ok "a client key arrives when the call names key" || bad "cert_get served no key"
+echo "$WITHKEY" | json "d['result']['structuredContent']['key_pem']" | tr -d '\r' > "$WORK/mcp.key"
+[[ "$(openssl pkey -in "$WORK/mcp.key" -pubout 2>/dev/null | sha1sum)" ==      "$(openssl x509 -in "$WORK/mcp.pem" -noout -pubkey | sha1sum)" ]] \
+  && ok "and it is the key of that certificate" || bad "the served key does not match the certificate"
+
+# The CA's own leaf key stays unserved here too.
+FORBID=$(mcp "tools/call" "$(mcp_body call-4 tools/call '{"name":"cert_get","arguments":{"id":"server","include":["key"]}}')" cert_get)
+echo "$FORBID" | json "d['result']['isError']" | grep -q True \
+  && ok "the CA's own leaf key is refused over MCP" || bad "the server key was served"
+echo "$FORBID" | grep -q "PRIVATE KEY" && bad "the refusal carried a key" || ok "and the refusal carries no key"
+
+# Revoke and un-revoke over MCP, and watch the published list.
+mcp "tools/call" "$(mcp_body call-5 tools/call '{"name":"cert_revoke","arguments":{"id":"mcp.local","reason":"keyCompromise"}}')" cert_revoke \
+  | json "d['result']['structuredContent']['cert']['status']" | grep -q revoked \
+  && ok "cert_revoke revoked it" || bad "revoke over MCP failed"
+curl -fsS "http://127.0.0.1:$HTTP_PORT/crl.pem" -o "$WORK/mcp-crl.pem"
+openssl crl -in "$WORK/mcp-crl.pem" -noout -text | grep -qi "$MCP_SERIAL" \
+  && ok "the published CRL names the serial" || bad "the CRL lacks $MCP_SERIAL"
+openssl verify -crl_check -CAfile "$WORK/ca.pem" -CRLfile "$WORK/mcp-crl.pem" "$WORK/mcp.pem" >/dev/null 2>&1 \
+  && bad "openssl verifies a revoked leaf" || ok "and openssl rejects the revoked leaf"
+mcp "tools/call" "$(mcp_body call-6 tools/call '{"name":"cert_unrevoke","arguments":{"id":"mcp.local"}}')" cert_unrevoke \
+  | json "d['result']['structuredContent']['cert']['status']" | grep -q active \
+  && ok "cert_unrevoke put it back" || bad "unrevoke over MCP failed"
+curl -fsS "http://127.0.0.1:$HTTP_PORT/crl.pem" -o "$WORK/mcp-crl2.pem"
+openssl verify -crl_check -CAfile "$WORK/ca.pem" -CRLfile "$WORK/mcp-crl2.pem" "$WORK/mcp.pem" >/dev/null \
+  && ok "the leaf verifies again" || bad "the un-revoked leaf still fails"
+mcp "tools/call" "$(mcp_body call-7 tools/call '{"name":"crl_refresh","arguments":{}}')" crl_refresh \
+  | json "d['result']['structuredContent']['crl']['number']" | grep -q . \
+  && ok "crl_refresh reports the new list" || bad "crl_refresh failed"
+
+# A field the client wrote over two field lines is one value: the second Accept
+# line counts as much as the first.
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' -H 'Accept: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' \
+  --data-binary "$(mcp_body list-5 tools/list '')")
+[[ "$CODE" == "200" ]] && ok "an Accept split over two lines, the second JSON, is served (200)" \
+  || bad "a split Accept was answered with $CODE, want 200"
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' -H 'Accept: text/html' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' \
+  --data-binary "$(mcp_body list-6 tools/list '')")
+[[ "$CODE" == "406" ]] && ok "a split Accept that names no JSON is refused (406)" \
+  || bad "a JSON-less split Accept was answered with $CODE, want 406"
+
+# An argument that is present and empty is not an argument that is absent: a call
+# that cannot be honoured must not issue anything at all.
+for ARGS in '{"id":"strict.local","sans":["dns:strict.local"],"lifetime":""}' \
+            '{"id":"strict.local","sans":["dns:strict.local",null]}' \
+            '{"id":"strict.local","sans":["dns:strict.local",5]}'; do
+  mcp "tools/call" "$(mcp_body call-9 tools/call "$(printf '{"name":"cert_issue","arguments":%s}' "$ARGS")")" cert_issue \
+    | grep -q '"isError": *true' && ok "a call with $ARGS was refused" \
+    || bad "a call with $ARGS was not refused"
+done
+mcp "tools/call" "$(mcp_body call-10 tools/call '{"name":"cert_get","arguments":{"id":"strict.local"}}')" cert_get \
+  | grep -q 'not_found: ' && ok "and none of them issued a certificate" \
+  || bad "one of the refused calls issued strict.local after all"
+
+# The advice a refused renewal carries is the interface an agent acts on: a
+# renewal reuses the key, so it must point at a replacement and never at taking
+# the certificate off the CRL.
+mcp "tools/call" "$(mcp_body call-11 tools/call '{"name":"cert_issue","arguments":{"id":"renewadvice.local","sans":["dns:renewadvice.local"]}}')" cert_issue >/dev/null
+mcp "tools/call" "$(mcp_body call-12 tools/call '{"name":"cert_revoke","arguments":{"id":"renewadvice.local","reason":"keyCompromise"}}')" cert_revoke >/dev/null
+ADVICE=$(mcp "tools/call" "$(mcp_body call-13 tools/call '{"name":"cert_renew","arguments":{"id":"renewadvice.local"}}')" cert_renew)
+echo "$ADVICE" | grep -q "already_revoked" && ok "renewing a revoked certificate is refused" \
+  || bad "renewing a revoked certificate: $ADVICE"
+echo "$ADVICE" | grep -q "cert_unrevoke" && bad "the renewal advice sends the agent to cert_unrevoke" \
+  || ok "and it does not advise un-revoking the revoked key"
+echo "$ADVICE" | grep -q "cert_issue" && ok "it points at a replacement issued under a new id" \
+  || bad "the renewal advice does not name the way out: $ADVICE"
+
 # ------------------------------------------------------------------ 7. CRL
 step "7. the certificate revocation list"
 curl -fsS "http://127.0.0.1:$HTTP_PORT/crl.pem" -o "$WORK/crl.pem"
@@ -492,6 +680,47 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -c "$WORK/jar_new.txt" -X POST --d
 [[ "$CODE" == "303" ]] && ok "the new token signs a browser in (303)" || bad "the new token cannot sign a browser in ($CODE)"
 curl -fsS -b "$WORK/jar_new.txt" "$UI/certs" | grep -q "Log out" \
   && ok "and that session works" || bad "the new session does not work"
+
+# The endpoint reads the same token file the REST API documents, so a rotation
+# reaches MCP with no restart: the old bearer token stops, the new one starts.
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" -H "Authorization: Bearer $TOKEN" \
+  -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' \
+  --data-binary "$(mcp_body list-3 tools/list '')")
+[[ "$CODE" == "401" ]] && ok "the pre-rotation token is refused on MCP (401)" \
+  || bad "the old token still works on MCP ($CODE)"
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_HTTP" -H "Authorization: Bearer $NEW" \
+  -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' \
+  --data-binary "$(mcp_body list-4 tools/list '')")
+[[ "$CODE" == "200" ]] && ok "the rotated token works on MCP, no restart" \
+  || bad "the new token returned $CODE on MCP"
+
+# ------------------------------------------------------------------ 9b. --no-web
+step "9b. serve --no-web"
+kill "$SRV_PID" 2>/dev/null; sleep 0.4
+MINISSL_STATE=$STATE "${M[@]}" serve --http 127.0.0.1:$HTTP_PORT --https 127.0.0.1:$HTTPS_PORT \
+  --no-web >"$WORK/serve-noweb.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do
+  curl -fsS "http://127.0.0.1:$HTTP_PORT/healthz" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+curl -fsS "http://127.0.0.1:$HTTP_PORT/healthz" >/dev/null 2>&1 && ok "the API-only server is up" \
+  || bad "the --no-web server did not come up"
+curl -fsS "http://127.0.0.1:$HTTP_PORT/" | grep -q "/v1/mcp" \
+  && ok "the index on / names the MCP endpoint" || bad "the index does not name /v1/mcp"
+curl -s "http://127.0.0.1:$HTTP_PORT/" | grep -qi "<html" && bad "the browser interface is served with --no-web" \
+  || ok "and serves no browser interface"
+TOKEN=$NEW   # the MCP helpers sign with $TOKEN, which rotation replaced
+NOWEB=$(mcp "tools/call" "$(mcp_body call-8 tools/call '{"name":"ca_status"}')" ca_status)
+echo "$NOWEB" | json "d['result']['structuredContent']['root']['subject']" | grep -q "e2e Local Root CA" \
+  && ok "the MCP endpoint works with the interface off" || bad "MCP with --no-web: $NOWEB"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/certs")
+[[ "$CODE" == "404" ]] && ok "the interface paths are gone, not redirected" \
+  || bad "/certs returned $CODE with --no-web, want 404"
+curl -s "http://127.0.0.1:$HTTP_PORT/certs" | grep -qi "<html" && bad "the interface answered on /certs" \
+  || ok "and no page answers there"
 
 # ------------------------------------------------------------------ 10. stop
 step "10. shutdown"
