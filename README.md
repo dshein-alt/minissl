@@ -458,10 +458,19 @@ stylesheet is the only subresource a page loads.
 ## Revocation and the CRL
 
 Revoking a certificate adds its serial to a CRL signed by the root, and
-regenerates `state/crl.pem` and `state/crl.der`. The server regenerates the
+regenerates `state/crl.der` and `state/crl.pem`. The server regenerates the
 list on every revocation and on an hourly timer, so a list is never served
-past its `nextUpdate`. Every issued certificate carries a CRL Distribution
-Point pointing at `<public-url>/crl.pem`.
+past its `nextUpdate`.
+
+Every issued certificate carries a CRL Distribution Point at
+`<public-url>/crl.der`. The DER file is the one the certificate points at:
+RFC 5280 §4.2.1.13 fixes the encoding at an HTTP distribution point as DER,
+because a client fetches that URL and hands the bytes straight to its CRL
+parser, with no decoding step in between. A point naming the PEM copy hands
+that client ASCII armour its parser refuses, and revocation becomes
+uncheckable through the certificate: the list exists and nobody can reach it.
+`GET /crl.pem` publishes the same list in the encoding `openssl -CRLfile` and a
+text editor want.
 
 The key material of a revoked client is **never deleted**: revocation is a CRL
 entry, not a file removal, and `state/clients/<id>/` stays readable for
@@ -470,19 +479,109 @@ forensics.
 Checking is per-client and opt-in:
 
 ```sh
-# OpenSSL CLI
+# OpenSSL CLI, with the list supplied by hand, in either encoding
 openssl verify -crl_check -CAfile ca.pem -CRLfile crl.pem cert.pem
+openssl crl -inform DER -in crl.der -outform PEM -out crl.pem   # the one conversion
 
 # curl
 curl --cacert ca.pem --crlfile crl.pem https://api.local:8443/
 
 # nginx: CRL for client certificates
 ssl_crl /etc/ssl/minissl/crl.pem;
-
-# Go
-pool := x509.NewCertPool(); pool.AddCert(root)
-leaf.Verify(x509.VerifyOptions{Roots: pool, CRLs: crls})   // crls from ParseRevocationList
 ```
+
+**Go has no revocation checking to opt into.** `x509.VerifyOptions` has no CRL
+field, and `Certificate.Verify` validates the chain and stops: signatures,
+validity, key usages, name constraints — and no list lookup anywhere in the
+standard library. A Go client that wants revocation reads the distribution
+point out of the certificate, fetches it over a transport that trusts the root,
+and makes the checks that matter itself:
+
+```go
+// The chain: all Verify does, and all it is asked to do.
+pool := x509.NewCertPool()
+pool.AddCert(root) // the trust anchor
+if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+	return err
+}
+
+// A certificate with no distribution point has nothing to check against. That
+// is a finding, not a pass, and indexing the list without asking panics on it.
+if len(leaf.CRLDistributionPoints) == 0 {
+	return errors.New("the certificate carries no CRL Distribution Point")
+}
+
+// The point serves DER, per RFC 5280. The point of a private CA is served by a
+// leaf that CA signed, so the root joins the transport's trust — with the
+// system pool kept beside it, and the server's name still checked.
+sys, err := x509.SystemCertPool()
+if err != nil || sys == nil {
+	sys = x509.NewCertPool()
+}
+sys.AddCert(root)
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.TLSClientConfig = &tls.Config{RootCAs: sys, MinVersion: tls.VersionTLS12}
+defer transport.CloseIdleConnections()
+client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+resp, err := client.Get(leaf.CRLDistributionPoints[0])
+if err != nil {
+	return err
+}
+defer resp.Body.Close()
+if resp.StatusCode != http.StatusOK {
+	return fmt.Errorf("fetch CRL: %s", resp.Status)
+}
+body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+if err != nil {
+	return err
+}
+rl, err := x509.ParseRevocationList(body)
+if err != nil {
+	return err
+}
+if err := rl.CheckSignatureFrom(root); err != nil {
+	return fmt.Errorf("not our list: %w", err) // signed by somebody else
+}
+
+// Both ends of the validity window, RFC 5280 §5.1.2.4: a list past its
+// nextUpdate, and a list whose thisUpdate is still in the future, are lists
+// whose silence about a serial proves nothing.
+if now := time.Now(); now.Add(5*time.Minute).Before(rl.ThisUpdate) || now.After(rl.NextUpdate) {
+	return errors.New("the CRL is not the issuer's current list")
+}
+
+for _, e := range rl.RevokedCertificateEntries {
+	if e.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
+		return fmt.Errorf("revoked at %s, reason code %d", e.RevocationTime, e.ReasonCode)
+	}
+}
+return nil
+```
+
+`examples/revoked` is that program, whole and tested, over the URL in the
+certificate and not a file handed to it:
+
+```sh
+$ go build -o revoked ./examples/revoked
+$ ./revoked -ca ca.pem state/clients/db.local/cert.pem
+certificate  state/clients/db.local/cert.pem
+subject      CN=db.local
+serial       3
+chain        verifies against CN=miniSSL Local Root CA
+crl          https://ca.internal:19443/crl.der (241 bytes, DER)
+signature    verified against the root
+crl          #4, thisUpdate 2026-05-01T09:00:00Z, nextUpdate 2026-05-08T09:00:00Z, 2 entries
+revoked      yes, at 2026-05-01T09:12:33Z, reason keyCompromise
+$ echo $?
+1
+```
+
+The exit status is the answer: `1` revoked, `0` a certificate that stands, `2` a
+check that could not be made — which is not the same answer as "not revoked",
+and is the distinction a script that treats a fetch failure as a pass gets
+wrong. Build the binary to read it: `go run` collapses every non-zero status of
+the program to `1`, so under `go run` a revoked certificate and an unmakeable
+check are the same number.
 
 Browsers do not check CRLs of private CAs in practice (they use OCSP stapling,
 and this tool has no OCSP responder). For browser-facing test environments,
@@ -501,7 +600,7 @@ state/
   ca/ca.crt            root certificate
   clients/<id>/        key.pem  cert.pem  chain.pem  meta.json
   server/              the API's own TLS leaf, signed by this CA
-  crl.pem  crl.der     the current CRL
+  crl.der  crl.pem     the current CRL: DER at the distribution point, PEM for openssl
   db.json              the certificate database (index.txt of a classic mini-CA)
   config.json          public URL, ports, lifetimes, server names, API token (0600)
   archive/<timestamp>/  material of a CA replaced with --force
@@ -628,9 +727,10 @@ behind it.
   a test lab, generate the CA, print the key with `minissl ca key`, move it
   offline, and re-init this instance with `ca init --force` so the online CA
   is not the trust anchor.
-- **`/ca.pem` and `/crl.pem` are public.** That is the intent: they are public
-  artefacts, and clients must be able to fetch them before they have any
-  credentials.
+- **`/ca.pem`, `/crl.der` and `/crl.pem` are public.** That is the intent: they
+  are public artefacts, and clients must be able to fetch them before they have
+  any credentials — a client fetching the CRL from the distribution point in a
+  certificate has no token to present.
 - **HTTPS of the API** is signed by this CA, so a client that installed the
   root verifies the API without flags. Plain HTTP on `:19080` is offered for
   scripted issuance on a trusted network; use `:19443` when the network is not.
@@ -736,6 +836,7 @@ internal/ca/         the CA: root, issuance, revocation, CRL, state, locking
 internal/api/        the HTTP/HTTPS API: routing, auth, handlers
 internal/web/        the browser interface: templates, session, no JavaScript
 internal/cli/        the command line: flags, commands, output
+examples/revoked/    a Go client that checks revocation, which the stdlib does not
 scripts/e2e.sh       end-to-end: CLI + API + openssl as an independent verifier
 ```
 
@@ -754,8 +855,13 @@ configured public URL. The API tests cover auth, the public endpoints, the
 issue/revoke flow, validation and status codes. The web tests drive a real
 server over HTTP with a cookie jar: login, the session ticket and its signature,
 the CSRF value, every page, every download, and the fact that no page ships a
-script. `scripts/e2e.sh` repeats the whole story through the CLI, the API, the
-web interface and `openssl verify -crl_check`.
+script. The example's tests sign a root, a leaf and a list in memory and check
+the answers: revoked, standing, a list the root did not sign, a stale list, and
+the list discovered through the certificate's own distribution point.
+`scripts/e2e.sh` repeats the whole story through the CLI, the API, the web
+interface and `openssl verify -crl_check`, and checks the distribution point as
+a client does: read the URL out of the leaf, fetch it, prove the bytes are DER,
+signed by the root, and enough to reject the revoked leaf.
 
 ## License
 
