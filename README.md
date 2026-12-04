@@ -64,6 +64,7 @@ curl -fsS http://ca.internal:19080/ca.pem -o ca.pem       # distribute the root
 - [Trust the root CA](#trust-the-root-ca)
 - [CLI](#cli)
 - [HTTP and HTTPS API](#http-and-https-api)
+- [MCP endpoint](#mcp-endpoint)
 - [Web interface](#web-interface)
 - [Revocation and the CRL](#revocation-and-the-crl)
 - [State directory](#state-directory)
@@ -309,6 +310,111 @@ curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" \
   'https://ca.internal:19443/v1/certs/api.local?reason=keyCompromise'
 ```
 
+## MCP endpoint
+
+`POST /v1/mcp` speaks the **Model Context Protocol** over Streamable HTTP, so an
+MCP host can drive the same CA an operator drives from the CLI. It is a route of
+the API, on both listeners, with the same bearer token: no new flag, no new
+config key, and it works under `serve --no-web`.
+
+Two revisions are served, chosen per request, with no handshake to remember:
+
+| revision | how a request says what it is |
+|---|---|
+| `2026-07-28` | `MCP-Protocol-Version`, `Mcp-Method` (and `Mcp-Name` for a tool call) headers, plus `params._meta` carrying the version, the client capabilities and, optionally, the client info |
+| `2025-11-25` | `initialize` → `notifications/initialized`, then `MCP-Protocol-Version: 2025-11-25` on every POST |
+
+`server/discover` answers with both versions and the server identity; a modern
+client may skip it and call a tool straight away. There are no sessions, no SSE,
+no resources and no prompts: one JSON object per POST. A `GET`, `HEAD`, `DELETE`
+or `OPTIONS` on the endpoint is a 405 with `Allow: POST`, an `Origin` that is not
+one of this server's own origins is a 403, and an `Mcp-Session-Id` is ignored.
+The origins are the one the configured public URL names — a
+`public_url` of `https://ca.example/pki` is reached from `https://ca.example`,
+so the path is not part of the origin — plus, on a connection that really came
+from loopback, the local address the request arrived on. `Host`, `Forwarded` and
+`X-Forwarded-*` are never consulted.
+
+The nine tools, in the order `tools/list` returns them:
+
+| tool | arguments (`*` required) | what it does |
+|---|---|---|
+| `ca_status` | | root, counts, leaf lifetime, public URLs, CRL |
+| `artifact_get` | `name*` (`ca`, `crl`) | the root or the CRL as PEM (reading the CRL refreshes it if it is stale) |
+| `cert_list` | `status`, `query`, `limit`, `offset` | list, filter and page: `query` is a substring of the id, the CN or a SAN |
+| `cert_get` | `id*`, `include` | one record, plus the PEM bodies named |
+| `cert_issue` | `sans*`, `id`, `cn`, `lifetime`, `include` | issue a leaf |
+| `cert_renew` | `id*`, `lifetime`, `include` | renew: a new serial, the same key, the old serial superseded |
+| `cert_revoke` | `id*`, `reason` | revoke and publish a CRL |
+| `cert_unrevoke` | `id*` | take it off the CRL again |
+| `crl_refresh` | | regenerate the CRL now |
+
+`include` names the PEM bodies the result carries — `cert`, `key`, `chain`,
+`ca` — and replaces the default: nothing on `cert_get`, `cert` and `chain` on
+issuance and renewal, so asking for `ca` alone gets the root and no leaf. A
+**client's private key is returned only when the call names `key`** — and the
+CA's own leaf key is never served, on any tool, on any route. A renewal of the
+CA's own leaf that asks for a key is refused before the serial moves.
+
+Omit `lifetime` to use the configured default. A supplied lifetime must be a
+nonblank duration string. On `cert_issue`, a blank `id` or `cn` is derived from
+the SANs. Use `"include": []` to return metadata only. Every element of `sans`
+and `include` must be a nonblank string.
+
+A successful call answers with `structuredContent` (the data, shaped by the
+tool's `outputSchema`) and one short text block that summarises it. PEM is in
+`structuredContent` only. A call the tool refused is a result with `isError:
+true` and one text block of `code: what to do next`, e.g.
+`already_exists: Choose another ID or call cert_renew to extend the existing
+certificate.` A call the *request* got wrong is a JSON-RPC error instead. The
+advice is the one for the tool that answered: a renewal of a revoked certificate
+says that renewal reuses the private key and points at a replacement under a new
+id, and never at `cert_unrevoke`, which would put a revoked key back in service.
+
+```sh
+curl --fail-with-body --cacert ca.pem https://ca.internal:19443/v1/mcp \
+  -H "Authorization: Bearer ${MINISSL_TOKEN}" \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  --data-binary '{"jsonrpc":"2.0","id":"list-1","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+A tool call adds `-H 'Mcp-Name: ca_status'` and `"name":"ca_status"` in `params`;
+the header and the body have to agree, and a mismatch is refused.
+
+In an MCP host, configure the URL of the endpoint, the bearer header, and the
+trust anchor. **The shape of these settings is specific to each host** — this is
+one client's spelling, not a miniSSL format:
+
+```jsonc
+{
+  "mcpServers": {
+    "minissl": {
+      "url": "https://ca.internal:19443/v1/mcp",
+      "headers": { "Authorization": "Bearer ${MINISSL_TOKEN}" },
+      "transport": "streamable-http"
+    }
+  }
+}
+```
+
+The endpoint is authenticated, so the host needs the token: `minissl token` prints
+the stored one, `minissl token --rotate` replaces it, and a running server picks
+the new value up on the next request — the same on-disk rotation the REST API
+uses, so a rotation applies to MCP without a restart. Trust the root the way the
+[HTTP API](#http-and-https-api) section describes (`/ca.pem`), and talk HTTPS to
+the endpoint: the bearer token travels in a header.
+
+`tools/call` is rate-limited per server process — a burst of 20 calls, refilled at
+10 a second, shared by both listeners because the CA behind them has one
+credential. Over the limit the answer is HTTP 429 with `Retry-After: 1`, and no
+work reaches the CA. `tools/list` and `server/discover` are outside the limit.
+
+JSON-RPC request IDs are not replay protection: a client that loses the answer to
+`cert_issue` should call `cert_get` or `ca_status` before retrying it.
+
 ## Web interface
 
 `minissl serve` also serves a browser interface **on the root of both listeners**:
@@ -435,11 +541,14 @@ which is all the server publishes for the CA side.
 The CA's own TLS leaf (`/certs/server`, record `server`) is CA-side material too:
 its certificate and chain are offered, and its key is refused — `403` from
 `/certs/server/file/key.pem`, and `403` from `GET /v1/certs/server?include=key`;
+the MCP tools answer the same refusal with a `forbidden` tool error, and refuse a
+`cert_renew` of `server` that asks for a key before they touch the serial;
 renewing it returns the new certificate and no `key_pem`. `minissl ca key`, on the
 machine holding the state directory, is the only way to read a CA-side key.
 
 A client certificate does offer its key, because handing a client a key is the
-point of a test CA and `POST /v1/certs` returns the same key.
+point of a test CA and `POST /v1/certs` returns the same key. Over MCP it is
+opt-in: the key appears only in a result whose call named `key` in `include`.
 
 ### Headers
 
