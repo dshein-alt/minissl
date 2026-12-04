@@ -1,0 +1,54 @@
+{{define "content"}}
+<h1>Issue a certificate</h1>
+<p class="muted">The key pair is generated here and shown once, on the page that follows —
+the same answer <code>POST /v1/certs</code> gives. Copies stay in the state directory, so
+the files can be downloaded again later.</p>
+
+<form method="post" action="/certs" class="panel form">
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <input type="hidden" name="_form" value="{{form .S "/certs"}}">
+
+  <fieldset>
+    <legend>Names</legend>
+    <div class="field">
+      <label for="sans">Subject alternative names <span class="req">required</span></label>
+      <textarea id="sans" name="sans" rows="4" spellcheck="false" autocapitalize="off"
+        autocomplete="off" placeholder="dns:api.local&#10;ip:127.0.0.1" required>{{.Data.Form.SANs}}</textarea>
+      <p class="muted small">One per line, <code>dns:</code>, <code>ip:</code>, <code>email:</code>,
+      <code>uri:</code> — a bare name is taken as a DNS name. Wildcards are allowed. Nothing
+      inside a line splits a value, so <code>uri:https://x.test/a,b</code> and
+      <code>email:"a b"@example.test</code> each stay one name.</p>
+    </div>
+    <div class="field">
+      <label for="id">ID</label>
+      <input id="id" name="id" type="text" spellcheck="false" autocapitalize="off"
+             autocomplete="off" placeholder="api.local" value="{{.Data.Form.ID}}">
+      <p class="muted small">The directory name under <code>state/clients</code>. Empty takes the
+      first name. Lower-case letters, digits, <code>.</code>, <code>-</code>, <code>_</code>.</p>
+    </div>
+    <div class="field">
+      <label for="cn">Common name</label>
+      <input id="cn" name="cn" type="text" spellcheck="false" autocapitalize="off"
+             autocomplete="off" placeholder="api.local" value="{{.Data.Form.CN}}">
+      <p class="muted small">Empty takes the first name.</p>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Validity</legend>
+    <div class="field">
+      <label for="lifetime">Lifetime</label>
+      <input id="lifetime" name="lifetime" type="text" spellcheck="false" autocomplete="off"
+             inputmode="text" placeholder="{{.Data.Lifetime}}d" value="{{.Data.Form.Lifetime}}">
+      <p class="muted small">A number of days, or <code>825d</code>, <code>2w</code>, <code>720h</code>.
+      Empty takes the configured default of {{.Data.Lifetime}} days — the 825 days Apple requires of
+      TLS leaves.</p>
+    </div>
+  </fieldset>
+
+  <p class="row">
+    <button class="btn primary" type="submit">Issue certificate</button>
+    <a class="btn ghost" href="/certs">Cancel</a>
+  </p>
+</form>
+{{end}}

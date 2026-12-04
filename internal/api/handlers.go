@@ -64,6 +64,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			"GET  /healthz   liveness",
 		},
 		"authenticated": []string{
+			"GET    /v1                  this index",
 			"GET    /v1/ca               root certificate summary",
 			"GET    /v1/certs            list certificates",
 			"POST   /v1/certs            issue a certificate",
@@ -76,7 +77,21 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			"POST   /v1/crl/refresh      regenerate the CRL",
 		},
 		"auth": "Authorization: Bearer <token>",
+		"ui":   s.uiIndex(),
 	})
+}
+
+// uiIndex points at the browser interface, when it is enabled: a client that
+// reads the index should find the human door as well as the machine one.
+func (s *Server) uiIndex() any {
+	if s.web == nil {
+		return "disabled"
+	}
+	return map[string]any{
+		"path":  "/", // the interface holds the root; this index is on /v1
+		"login": "POST /login with form field token=<api token>",
+		"auth":  "the same bearer token, as a form or an Authorization header",
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

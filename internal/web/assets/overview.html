@@ -1,0 +1,65 @@
+{{define "content"}}
+<h1>Overview</h1>
+<div class="grid">
+
+  <section class="panel">
+    <h2>Root CA</h2>
+    <dl class="kv">
+      <dt>Subject</dt><dd>{{.Data.Root.Subject}}</dd>
+      <dt>Valid</dt><dd>{{date .Data.Root.NotBefore}} → {{date .Data.Root.NotAfter}}
+        <span class="muted">({{days .Data.Root.NotAfter}})</span></dd>
+      <dt>Fingerprint</dt><dd class="mono break">{{.Data.Root.Fingerprint}}</dd>
+      <dt>Serial</dt><dd class="mono">{{.Data.Root.Serial}}</dd>
+    </dl>
+    <p class="row">
+      <a class="btn" href="/ca">Certificate</a>
+      <a class="btn" href="/ca.pem" download>Download ca.pem</a>
+    </p>
+  </section>
+
+  <section class="panel">
+    <h2>Certificates</h2>
+    <dl class="kv">
+      <dt>Active</dt><dd><a href="/certs">{{.Data.Active}}</a></dd>
+      <dt>Revoked</dt><dd>{{.Data.Revoked}}</dd>
+      <dt>Expiring in 30 days</dt><dd>{{if .Data.Expiring}}<span class="badge warn">{{.Data.Expiring}}</span>{{else}}0{{end}}</dd>
+      <dt>Expired</dt><dd>{{if .Data.Expired}}<span class="badge bad">{{.Data.Expired}}</span>{{else}}0{{end}}</dd>
+    </dl>
+    <p class="row">
+      <a class="btn" href="/certs">List</a>
+      <a class="btn primary" href="/certs/new">Issue</a>
+    </p>
+  </section>
+
+  <section class="panel">
+    <h2>Revocation list</h2>
+    <dl class="kv">
+      <dt>Number</dt><dd>#{{if .Data.CRL}}{{.Data.CRL.Number}}{{else}}—{{end}}</dd>
+      <dt>Published</dt><dd>{{if .Data.CRL}}{{time .Data.CRL.LastUpdate}} <span class="muted">({{ago .Data.CRL.LastUpdate}})</span>{{end}}</dd>
+      <dt>Next update</dt><dd>{{if .Data.CRL}}{{time .Data.CRL.NextUpdate}}{{end}}</dd>
+      <dt>Entries</dt><dd>{{if .Data.CRL}}{{.Data.CRL.Revoked}}{{end}}
+        {{if .Data.CRL}}{{if .Data.CRL.Stale}}<span class="badge bad">stale</span>{{end}}{{end}}</dd>
+    </dl>
+    <p class="row">
+      <a class="btn" href="/crl">List</a>
+      <a class="btn" href="/crl.pem" download>Download crl.pem</a>
+    </p>
+  </section>
+
+  <section class="panel">
+    <h2>Server</h2>
+    <dl class="kv">
+      <dt>Version</dt><dd class="mono">{{.Data.Version}}</dd>
+      <dt>Uptime</dt><dd>{{.Data.Uptime}}</dd>
+      <dt>Public URL</dt><dd class="mono break">{{if .Data.PublicURL}}{{.Data.PublicURL}}{{else}}—{{end}}</dd>
+      <dt>Auth</dt><dd>{{.Data.AuthState}}</dd>
+      {{with .Data.Server}}
+      <dt>API leaf</dt><dd><a href="{{.Href}}">{{.ID}}</a>
+        <span class="muted">{{join .SANs ", "}}</span></dd>
+      {{end}}
+    </dl>
+    <p class="row"><a class="btn" href="/status">Status</a></p>
+  </section>
+
+</div>
+{{end}}

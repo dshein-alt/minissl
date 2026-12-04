@@ -1,0 +1,64 @@
+{{define "content"}}
+<h1>Certificate revocation list</h1>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Current CRL</h2>
+    <dl class="kv">
+      <dt>Number</dt><dd>#{{if .Data.Info}}{{.Data.Info.Number}}{{else}}—{{end}}</dd>
+      <dt>Last update</dt><dd>{{if .Data.Info}}{{time .Data.Info.LastUpdate}} <span class="muted">({{ago .Data.Info.LastUpdate}})</span>{{end}}</dd>
+      <dt>Next update</dt><dd>{{if .Data.Info}}{{time .Data.Info.NextUpdate}} <span class="muted">({{ago .Data.Info.NextUpdate}})</span>{{end}}</dd>
+      <dt>Entries</dt><dd>{{if .Data.Info}}{{.Data.Info.Revoked}}{{end}}
+        {{if .Data.Info}}{{if .Data.Info.Stale}} <span class="badge bad">stale</span>{{end}}{{end}}</dd>
+      <dt>URL</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.URL}}{{end}}</dd>
+      <dt>File</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.Path}}{{end}}</dd>
+    </dl>
+    <p class="row">
+      <a class="btn" href="/crl.pem" download>Download crl.pem</a>
+      <a class="btn" href="/crl.der" download>Download crl.der</a>
+    </p>
+    <p class="muted small">The list is signed by the root key — the same key that signs
+    certificates, there is no separate CRL key. These two files are the signed list, in the two
+    encodings a client asks for; the key that signed them is not on this page, or on any other.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Publish a new CRL</h2>
+    <p class="muted">The list is regenerated on every revoke and unrevoke, and hourly by the
+    server. Refreshing it by hand moves <code>nextUpdate</code> forward when a client is
+    caching an old copy.</p>
+    <form method="post" action="/crl/refresh" class="field">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="_form" value="{{form .S "/crl/refresh"}}">
+      <button class="btn primary" type="submit">Refresh CRL</button>
+    </form>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Revoked <span class="muted">({{if .Data.ParseErr}}unknown{{else}}{{.Data.Active}}{{end}})</span></h2>
+  {{if .Data.ParseErr}}
+  <p class="muted">The revocations cannot be counted, so none are listed. Fix the file
+  (publishing a new list with the form above rewrites it) and reload this page.</p>
+  {{else if not .Data.Entries}}
+  <p class="muted">The list is empty: no certificate has been revoked, and no serial has been
+  superseded by a renewal.</p>
+  {{else}}
+  <div class="scroll">
+  <table class="rows">
+    <thead><tr><th>Serial</th><th>Certificate</th><th>At</th><th>Reason</th></tr></thead>
+    <tbody>
+    {{range .Data.Entries}}
+      <tr>
+        <td data-label="Serial" class="mono break">{{.Serial}}</td>
+        <td data-label="Certificate">{{if .ID}}<a class="mono" href="{{.Href}}">{{.ID}}</a>{{else}}<span class="muted">superseded serial</span>{{end}}</td>
+        <td data-label="At">{{time .At}}</td>
+        <td data-label="Reason">{{.Reason}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{end}}
+</section>
+{{end}}

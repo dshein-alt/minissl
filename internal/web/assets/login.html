@@ -1,0 +1,16 @@
+{{define "content"}}
+<section class="panel narrow">
+  <h1>Log in</h1>
+  <p class="muted">Enter the API token — the same credential the HTTP API takes in
+  <code>Authorization: Bearer &lt;token&gt;</code>. A page with no scripts cannot set
+  that header, so the token goes in this form and comes back as a session cookie.</p>
+  <form method="post" action="/login" class="stack">
+    <label for="token">API token</label>
+    <input id="token" name="token" type="password" autocomplete="off"
+           autocapitalize="off" spellcheck="false" autocorrect="off" required>
+    <button class="btn primary" type="submit">Log in</button>
+  </form>
+  <p class="muted small">The token is printed by <code>minissl token</code>. A session lasts
+  12 hours of idle time, 24 hours at most, and is valid for this interface only.</p>
+</section>
+{{end}}

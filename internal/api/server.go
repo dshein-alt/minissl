@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"minissl/internal/ca"
+	"minissl/internal/web"
 )
 
 // Options configures a Server.
@@ -35,6 +36,7 @@ type Options struct {
 	Token     string // bearer token; empty refuses all /v1 traffic
 	HTTPAddr  string // plain HTTP listener, default :19080
 	HTTPSAddr string // HTTPS listener, default :19443
+	Web       bool   // serve the browser interface on /
 	Logger    *slog.Logger
 }
 
@@ -43,6 +45,7 @@ type Server struct {
 	ca   *ca.CA
 	opts Options
 	log  *slog.Logger
+	web  *web.Handler
 
 	mu        sync.Mutex
 	leaf      *tls.Certificate
@@ -73,6 +76,16 @@ func New(c *ca.CA, opt Options) *Server {
 	}
 	s.publicURL = strings.TrimRight(c.Config().PublicURL, "/")
 	s.startedAt = time.Now()
+	if opt.Web {
+		s.web = web.New(c, web.Options{
+			Token:     opt.Token,
+			PublicURL: s.publicURL,
+			HTTPAddr:  s.httpAddr,
+			HTTPSAddr: s.httpsAddr,
+			Version:   buildVersion(),
+			Logger:    s.log,
+		})
+	}
 	return s
 }
 
@@ -128,6 +141,7 @@ func (s *Server) Run(ctx context.Context) error {
 		"https", "https://"+addrString(httpsLn.Addr()),
 		"ca_pem", "/ca.pem",
 		"crl", "/crl.pem",
+		"ui", uiState(s.web != nil, httpLn.Addr()),
 		"auth", s.authState())
 
 	select {
@@ -155,6 +169,15 @@ func addrString(a net.Addr) string {
 		return net.JoinHostPort(host, strconv.Itoa(ta.Port))
 	}
 	return a.String()
+}
+
+// uiState names the interface's URL for the startup line, or reports that it is
+// switched off (--no-web).
+func uiState(on bool, a net.Addr) string {
+	if !on {
+		return "disabled"
+	}
+	return "http://" + addrString(a) + web.Prefix + "/"
 }
 
 // maintain refreshes the CRL hourly and checks the server leaf daily, so a
@@ -208,11 +231,7 @@ func (s *Server) serverLeaf() (*tls.Certificate, error) {
 	}
 	s.leaf = &leaf
 	s.leafCheck = time.Now().Add(time.Hour)
-	// The cache must not outlive the leaf inside it. A leaf renewed for fifteen
-	// minutes is picked up at once and then has ten minutes left, with the next
-	// check an hour away: the listener would go on presenting a certificate past
-	// its expiry until the hourly maintenance cleared the cache. So the deadline of
-	// the cache is the deadline of the leaf, the same rule the CA applies to it.
+	// Recheck at the CA's renewal deadline even when it falls within the hour.
 	if crt, err := x509.ParseCertificate(leaf.Certificate[0]); err == nil {
 		if dl := ca.LeafRenewDeadline(crt.NotBefore, crt.NotAfter, 30*24*time.Hour); dl.Before(s.leafCheck) {
 			s.leafCheck = dl
@@ -239,24 +258,93 @@ func (s *Server) authState() string {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /{$}", s.handleIndex)
-	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("GET /ca.pem", s.handleCAPem)
-	mux.HandleFunc("GET /crl.pem", s.handleCRLPEM)
-	mux.HandleFunc("GET /crl.der", s.handleCRLDER)
+	// The public files, registered without a method so the pattern is more specific
+	// than the interface's "/": GET and HEAD serve, any other method is answered
+	// 405 with an Allow header, the way ServeMux does before a less specific
+	// pattern shadows it.
+	for _, pub := range []struct {
+		path string
+		h    http.HandlerFunc
+	}{
+		{"/healthz", s.handleHealth},
+		{"/ca.pem", s.handleCAPem},
+		{"/crl.pem", s.handleCRLPEM},
+		{"/crl.der", s.handleCRLDER},
+	} {
+		mux.Handle(pub.path, onlyMethods("GET, HEAD", pub.h))
+	}
 
-	mux.HandleFunc("GET /v1/ca", s.auth(s.handleCAInfo))
-	mux.HandleFunc("GET /v1/certs", s.auth(s.handleList))
-	mux.HandleFunc("POST /v1/certs", s.auth(s.handleIssue))
-	mux.HandleFunc("GET /v1/certs/{id}", s.auth(s.handleGet))
-	mux.HandleFunc("DELETE /v1/certs/{id}", s.auth(s.handleRevoke))
-	mux.HandleFunc("POST /v1/certs/{id}/renew", s.auth(s.handleRenew))
-	mux.HandleFunc("POST /v1/revoke", s.auth(s.handleRevokeBody))
-	mux.HandleFunc("POST /v1/unrevoke", s.auth(s.handleUnrevoke))
-	mux.HandleFunc("GET /v1/crl", s.auth(s.handleCRLInfo))
-	mux.HandleFunc("POST /v1/crl/refresh", s.auth(s.handleCRLRefresh))
+	// Register the endpoints and collect their methods for the per-path JSON 405s.
+	v1 := []struct {
+		pattern string
+		h       http.HandlerFunc
+	}{
+		// The endpoint index: it answers on /v1 always, and on / as well when the
+		// browser interface is off, because then the interface holds nothing.
+		{"GET /v1", s.handleIndex},
+		{"GET /v1/ca", s.auth(s.handleCAInfo)},
+		{"GET /v1/certs", s.auth(s.handleList)},
+		{"POST /v1/certs", s.auth(s.handleIssue)},
+		{"GET /v1/certs/{id}", s.auth(s.handleGet)},
+		{"DELETE /v1/certs/{id}", s.auth(s.handleRevoke)},
+		{"POST /v1/certs/{id}/renew", s.auth(s.handleRenew)},
+		{"POST /v1/revoke", s.auth(s.handleRevokeBody)},
+		{"POST /v1/unrevoke", s.auth(s.handleUnrevoke)},
+		{"GET /v1/crl", s.auth(s.handleCRLInfo)},
+		{"POST /v1/crl/refresh", s.auth(s.handleCRLRefresh)},
+	}
+	methods := make(map[string][]string, len(v1))
+	for _, r := range v1 {
+		mux.HandleFunc(r.pattern, r.h)
+		method, path, _ := strings.Cut(r.pattern, " ")
+		methods[path] = append(methods[path], method)
+		if method == http.MethodGet {
+			methods[path] = append(methods[path], http.MethodHead)
+		}
+	}
+	// Path-only handlers let ServeMux match the same segments for 405 responses
+	// as it does for the endpoints, including escapes within a segment.
+	for path, allow := range methods {
+		allowHeader := strings.Join(allow, ", ")
+		allowText := strings.Join(allow, " or ")
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", allowHeader)
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed",
+				"%s is not allowed on %s; it takes %s", r.Method, r.URL.Path, allowText)
+		})
+	}
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint; the index is on GET /v1")
+	})
+
+	if s.web != nil {
+		// The interface is a view of this API: same listeners, same token. It takes
+		// the root, and every API path above is a more specific pattern to ServeMux,
+		// so /healthz, /ca.pem, /crl.pem, /crl.der and /v1/* keep their shape.
+		mux.Handle("/", s.web.Handler())
+	} else {
+		mux.HandleFunc("GET /{$}", s.handleIndex)
+	}
 
 	return s.logging(mux)
+}
+
+// onlyMethods serves the handler for the methods named in allow (a comma list as
+// the header takes it) and refuses every other method with 405.
+func onlyMethods(allow string, h http.HandlerFunc) http.Handler {
+	ok := map[string]bool{}
+	for _, m := range strings.Split(allow, ",") {
+		ok[strings.TrimSpace(m)] = true
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ok[r.Method] {
+			h(w, r)
+			return
+		}
+		w.Header().Set("Allow", allow)
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed",
+			"%s is not allowed on %s", r.Method, r.URL.Path)
+	})
 }
 
 // ---------------------------------------------------------------- middleware

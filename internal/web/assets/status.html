@@ -1,0 +1,47 @@
+{{define "content"}}
+<h1>Status</h1>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Server</h2>
+    <dl class="kv">
+      <dt>Version</dt><dd class="mono">{{.Data.Version}}</dd>
+      <dt>Uptime</dt><dd>{{.Data.Uptime}}</dd>
+      <dt>State directory</dt><dd class="mono break">{{.Data.StateDir}}</dd>
+      <dt>HTTP</dt><dd class="mono">{{.Data.HTTPAddr}}</dd>
+      <dt>HTTPS</dt><dd class="mono">{{.Data.HTTPSAddr}}</dd>
+      <dt>Public URL</dt><dd class="mono break">{{if .Data.PublicURL}}{{.Data.PublicURL}}{{else}}—{{end}}</dd>
+      <dt>Auth</dt><dd>{{.Data.AuthState}}</dd>
+    </dl>
+    <p class="row"><a class="btn" href="/healthz" target="_blank" rel="noopener">/healthz</a></p>
+  </section>
+
+  <section class="panel">
+    <h2>Root CA</h2>
+    <dl class="kv">
+      <dt>Subject</dt><dd>{{.Data.Root.Subject}}</dd>
+      <dt>Valid until</dt><dd>{{date .Data.Root.NotAfter}} <span class="muted">({{days .Data.Root.NotAfter}})</span></dd>
+      <dt>Fingerprint</dt><dd class="mono break">{{.Data.Root.Fingerprint}}</dd>
+      {{if .Data.CRL}}
+      <dt>CRL</dt><dd>#{{.Data.CRL.Number}}, {{.Data.CRL.Revoked}} entries
+        {{if .Data.CRL.Stale}}<span class="badge bad">stale</span>{{end}}</dd>
+      {{end}}
+    </dl>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Configuration</h2>
+  <p class="muted small">state/config.json, as the CA reads it. The API token is never shown here.</p>
+  <dl class="kv">
+    {{range keys .Data.Config}}<dt>{{.}}</dt><dd class="mono break">{{index $.Data.Config .}}</dd>{{end}}
+  </dl>
+</section>
+
+<section class="panel">
+  <h2>API</h2>
+  <p class="muted small">The interface is a view of this API and implements none of it: every
+  action on these pages is one of these calls.</p>
+  <pre class="pem">{{join .Data.API "\n"}}</pre>
+</section>
+{{end}}

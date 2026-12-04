@@ -1,0 +1,60 @@
+{{define "content"}}
+<h1>{{.Data.Title}} <span class="mono">{{.Data.Row.ID}}</span></h1>
+<p class="muted">{{.Data.Note}}</p>
+
+<section class="panel">
+  <h2>Download</h2>
+  <ul class="files">
+    {{range .Data.Files}}
+    <li><a class="mono" href="{{.Href}}" download>{{.Name}}</a> <span class="muted">{{.Note}}</span></li>
+    {{end}}
+  </ul>
+  <p class="row"><a class="btn" href="{{.Data.Row.Href}}">Certificate page</a></p>
+</section>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Record</h2>
+    <dl class="kv">
+      <dt>ID</dt><dd class="mono">{{.Data.Row.ID}}</dd>
+      <dt>Common name</dt><dd class="mono break">{{.Data.Row.CN}}</dd>
+      <dt>Names</dt><dd class="mono break">{{join .Data.Row.SANs ", "}}</dd>
+      <dt>Serial</dt><dd class="mono break">{{.Data.Row.Serial}}</dd>
+      <dt>Valid</dt><dd>{{date .Data.Row.NotBefore}} → {{date .Data.Row.NotAfter}}
+        <span class="muted">({{days .Data.Row.NotAfter}})</span></dd>
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Install</h2>
+    <pre class="cmd">cp ca.pem /usr/local/share/ca-certificates/minissl.crt
+update-ca-certificates
+cp cert.pem /etc/ssl/private/app.crt
+cp key.pem  /etc/ssl/private/app.key</pre>
+    <p class="muted small">The root is public; a client key is not, and this is a test CA, which
+    is why it is handed out. Nothing here is deleted on revoke, so these files can be downloaded
+    again from the certificate page. The root key itself is never served.</p>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>PEM</h2>
+  {{if .Data.KeyPEM}}
+  <details open>
+    <summary><span class="mono">key.pem</span> — the private key</summary>
+    <pre class="pem">{{.Data.KeyPEM}}</pre>
+  </details>
+  {{end}}
+  <details>
+    <summary><span class="mono">cert.pem</span> — the leaf certificate</summary>
+    <pre class="pem">{{.Data.CertPEM}}</pre>
+  </details>
+  <details>
+    <summary><span class="mono">chain.pem</span> — leaf + root in one file</summary>
+    <pre class="pem">{{.Data.ChainPEM}}</pre>
+  </details>
+  <details>
+    <summary><span class="mono">ca.pem</span> — the root certificate</summary>
+    <pre class="pem">{{.Data.CAPem}}</pre>
+  </details>
+</section>
+{{end}}

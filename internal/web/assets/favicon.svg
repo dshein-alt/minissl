@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="miniSSL">
+  <rect width="32" height="32" fill="#262c33"/>
+  <rect width="32" height="4" fill="#c2410c"/>
+  <path fill="#eceef1" d="M16 8.5A4.5 4.5 0 0 0 11.5 13v2.5h-.7a1.3 1.3 0 0 0-1.3 1.3v6.4a1.3 1.3 0 0 0 1.3 1.3h10.4a1.3 1.3 0 0 0 1.3-1.3v-6.4a1.3 1.3 0 0 0-1.3-1.3h-.7V13A4.5 4.5 0 0 0 16 8.5Zm0 2.2a2.3 2.3 0 0 1 2.3 2.3v2.5h-4.6V13A2.3 2.3 0 0 1 16 10.7Z"/>
+  <rect x="15.1" y="17.4" width="1.8" height="4.6" fill="#c2410c"/>
+</svg>

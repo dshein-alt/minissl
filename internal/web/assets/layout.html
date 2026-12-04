@@ -1,0 +1,44 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<title>{{.Title}} · miniSSL</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="/">miniSSL<span> CA</span></a>
+    {{if .Auth}}
+    <nav class="nav">
+      <a class="{{active .Path "/"}}" href="/">Overview</a>
+      <a class="{{active .Path "/certs"}}" href="/certs">Certificates</a>
+      <a class="{{active .Path "/ca"}}" href="/ca">Root CA</a>
+      <a class="{{active .Path "/crl"}}" href="/crl">CRL</a>
+      <a class="{{active .Path "/status"}}" href="/status">Status</a>
+      <a class="cta {{active .Path "/certs/new"}}" href="/certs/new">+ Issue</a>
+    </nav>
+    <form class="out" method="post" action="/logout">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="_form" value="{{form .S "/logout"}}">
+      <button class="btn ghost" type="submit">Log out</button>
+    </form>
+    {{end}}
+  </div>
+</header>
+<main class="wrap">
+  {{if .Msg}}<p class="flash ok">{{.Msg}}</p>{{end}}
+  {{if .Err}}<p class="flash bad">{{.Err}}</p>{{end}}
+  {{template "content" .}}
+</main>
+<footer class="foot">
+  <p><strong>miniSSL</strong> — a tiny CA for local and test environments.
+  <em>Not for production:</em> this interface hands client private keys to anyone holding the API
+  token, and serves no CA-side key at all.</p>
+</footer>
+</body>
+</html>{{end}}

@@ -964,6 +964,7 @@ func runServe(args []string) int {
 		token     = fs.String("token", "", "API token (default: $MINISSL_TOKEN, then the stored token)")
 		publicURL = fs.String("public-url", "", "base URL clients reach this server on")
 		logLevel  = fs.String("log-level", "info", "debug, info, warn or error")
+		noWeb     = fs.Bool("no-web", false, "do not serve the browser interface on /")
 		serverSAN stringList
 	)
 	fs.Var(&serverSAN, "server-san", "names of the API's own TLS certificate, replacing the stored ones: dns:ca.example, ip:10.0.0.5")
@@ -1009,6 +1010,7 @@ func runServe(args []string) int {
 		Token:     tok,
 		HTTPAddr:  firstNonEmpty(*httpAddr, cfg.HTTPAddr),
 		HTTPSAddr: firstNonEmpty(*httpsAddr, cfg.HTTPSAddr),
+		Web:       !*noWeb,
 		Logger:    logger,
 	})
 
@@ -1107,11 +1109,13 @@ usage:
   minissl show <id>               show one certificate (--cert --chain --key print PEM)
   minissl crl                     show the CRL (--refresh regenerates it)
   minissl token                   print the API token (--rotate replaces it)
-  minissl serve                   serve the HTTP and HTTPS API
+  minissl serve                   serve the HTTP and HTTPS API, with the web UI on /
+                                  (--no-web serves the API only)
 
 examples:
   minissl ca init --public-url http://ca.internal:19080
-  minissl serve
+  minissl serve                   # API on :19080/:19443, web UI on http://host:19080/
+  minissl serve --no-web          # the API alone, no browser interface
   minissl issue api.local --san dns:api.local --san ip:127.0.0.1
   minissl revoke api.local --reason keyCompromise
   curl -fsS http://ca.internal:19080/ca.pem -o /usr/local/share/ca-certificates/minissl.crt

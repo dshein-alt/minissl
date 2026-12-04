@@ -1,0 +1,12 @@
+{{define "content"}}
+<section class="panel narrow">
+  <h1>Not done</h1>
+  <p class="bad-text">{{.Err}}</p>
+  <p class="row">
+    <a class="btn" href="/">Overview</a>
+    <a class="btn" href="/certs">Certificates</a>
+  </p>
+  <p class="muted small">Nothing was changed. The API answers the same requests as
+  <code>Authorization: Bearer &lt;token&gt;</code> — see <a href="/status">Status</a> for the endpoint list.</p>
+</section>
+{{end}}

@@ -1,0 +1,111 @@
+{{define "content"}}
+<p class="crumbs"><a href="/certs">Certificates</a> / <span class="mono">{{.Data.Row.ID}}</span></p>
+<h1>{{.Data.Row.ID}}
+  {{if .Data.Row.Revoked}}<span class="badge bad">revoked</span>
+  {{else if .Data.Row.Expired}}<span class="badge bad">expired</span>
+  {{else if .Data.Row.Expiring}}<span class="badge warn">expiring</span>
+  {{else}}<span class="badge ok">active</span>{{end}}
+  {{if .Data.Row.Server}}<span class="badge">server</span>{{end}}
+</h1>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Record</h2>
+    <dl class="kv">
+      <dt>ID</dt><dd class="mono">{{.Data.Row.ID}}</dd>
+      <dt>Common name</dt><dd class="mono break">{{.Data.Row.CN}}</dd>
+      <dt>Names</dt><dd class="mono break">{{join .Data.Row.SANs ", "}}</dd>
+      <dt>Serial</dt><dd class="mono break">{{.Data.Row.Serial}}</dd>
+      <dt>Fingerprint</dt><dd class="mono break">{{.Data.Row.Fingerprint}}</dd>
+      <dt>Issued</dt><dd>{{time .Data.Row.IssuedAt}}</dd>
+      <dt>Valid</dt><dd>{{date .Data.Row.NotBefore}} → {{date .Data.Row.NotAfter}}
+        <span class="muted">({{days .Data.Row.NotAfter}})</span></dd>
+      {{with .Data.Row.RevokedAt}}<dt>Revoked</dt><dd>{{time .}}</dd>{{end}}
+      {{if .Data.Row.Reason}}<dt>Reason</dt><dd>{{.Data.Row.Reason}}</dd>{{end}}
+      <dt>State files</dt><dd class="mono break">{{.Data.Row.Path}}</dd>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <h2>Download</h2>
+    <ul class="files">
+      {{range .Data.Files}}
+      <li><a class="mono" href="{{.Href}}" download>{{.Name}}</a> <span class="muted">{{.Note}}</span></li>
+      {{end}}
+    </ul>
+    {{if .Data.Row.Server}}
+    <p class="muted small">The private key of the CA's own certificate is not offered: it is
+    CA-side material, as is the root key, which no page of this interface serves.</p>
+    {{else}}
+    <p class="muted small">The private key is served because this is a test CA: the API hands
+    keys out the same way, and anyone holding the API token can read it. The root key and the
+    key of the CA's own certificate are never served.</p>
+    {{end}}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Actions</h2>
+  <div class="actions">
+    {{if .Data.Row.Revoked}}
+    <form method="post" action="{{.Data.Row.Base}}/unrevoke" class="field">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="_form" value="{{form .S (printf "%s/unrevoke" .Data.Row.Base)}}">
+      <div class="grow">
+        <label for="unrevoke">Remove from the CRL</label>
+        <p class="muted small">The certificate goes back to active; the key material on disk is untouched.</p>
+      </div>
+      <button class="btn" type="submit">Unrevoke</button>
+    </form>
+    {{else}}
+    <form method="post" action="{{.Data.Row.Base}}/revoke" class="field">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="_form" value="{{form .S (printf "%s/revoke" .Data.Row.Base)}}">
+      <div class="grow">
+        <label for="reason">Revoke</label>
+        <select id="reason" name="reason">
+          {{range .Data.Reasons}}<option value="{{.}}">{{.}}</option>{{end}}
+        </select>
+        <p class="muted small">Publishes a new CRL immediately. The key, certificate and chain stay on disk.</p>
+      </div>
+      <button class="btn danger" type="submit">Revoke</button>
+    </form>
+    {{end}}
+
+    <form method="post" action="{{.Data.Row.Base}}/renew" class="field">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="_form" value="{{form .S (printf "%s/renew" .Data.Row.Base)}}">
+      <div class="grow">
+        <label for="lifetime">Renew</label>
+        <input id="lifetime" name="lifetime" type="text" placeholder="825d" inputmode="text"
+               autocomplete="off" pattern="[0-9]*[smhdw]?">
+        <p class="muted small">Same key and names, a new serial and validity. The old serial goes on the CRL
+        with reason <code>superseded</code>. Empty takes the configured default.</p>
+      </div>
+      <button class="btn" type="submit">Renew</button>
+    </form>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>PEM</h2>
+  <details>
+    <summary><span class="mono">cert.pem</span> — the leaf certificate</summary>
+    <pre class="pem">{{.Data.CertPEM}}</pre>
+  </details>
+  {{if .Data.KeyPEM}}
+  <details>
+    <summary><span class="mono">key.pem</span> — the private key</summary>
+    <pre class="pem">{{.Data.KeyPEM}}</pre>
+  </details>
+  {{end}}
+  <details>
+    <summary><span class="mono">chain.pem</span> — leaf + root in one file</summary>
+    <pre class="pem">{{.Data.ChainPEM}}</pre>
+  </details>
+  <details>
+    <summary><span class="mono">ca.pem</span> — the root certificate</summary>
+    <pre class="pem">{{.Data.CAPem}}</pre>
+  </details>
+</section>
+{{end}}

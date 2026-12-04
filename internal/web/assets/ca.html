@@ -1,0 +1,48 @@
+{{define "content"}}
+<h1>Root CA certificate</h1>
+<div class="grid">
+  <section class="panel">
+    <h2>Identity</h2>
+    <dl class="kv">
+      <dt>Subject</dt><dd>{{.Data.Info.Subject}}</dd>
+      <dt>Issuer</dt><dd>{{.Data.Issuer}}</dd>
+      <dt>Serial</dt><dd class="mono">{{.Data.Info.Serial}}</dd>
+      <dt>Fingerprint</dt><dd class="mono break">{{.Data.Info.Fingerprint}}</dd>
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Key and validity</h2>
+    <dl class="kv">
+      <dt>Public key</dt><dd>{{.Data.PubKey}}</dd>
+      <dt>Signature</dt><dd>{{.Data.SigAlg}}</dd>
+      <dt>Key usage</dt><dd>{{.Data.KeyUsage}}</dd>
+      <dt>Not before</dt><dd>{{time .Data.Info.NotBefore}}</dd>
+      <dt>Not after</dt><dd>{{time .Data.Info.NotAfter}} <span class="muted">({{.Data.Days}})</span></dd>
+      <dt>State file</dt><dd class="mono break">{{.Data.Path}}</dd>
+    </dl>
+    <p class="row">
+      <a class="btn primary" href="/ca.pem" download>Download ca.pem</a>
+      <a class="btn" href="/crl.pem" download>crl.pem</a>
+      <a class="btn" href="/crl.der" download>crl.der</a>
+    </p>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Distribute the root</h2>
+  <p class="muted">A root certificate is public data: <code>GET /ca.pem</code> is served
+  without a token, so a new machine installs the trust anchor with one command.</p>
+  <pre class="cmd">curl -fsS http://&lt;this host&gt;/ca.pem -o ca.pem
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem   # macOS
+sudo cp ca.pem /usr/local/share/ca-certificates/minissl.crt &amp;&amp; sudo update-ca-certificates    # Debian/Ubuntu</pre>
+</section>
+
+<section class="panel">
+  <h2>Public key (PEM)</h2>
+  <p class="muted small">The whole certificate, public key included. This is the only file the
+  interface offers for the root: a root certificate is public data. The root private key is never
+  served by any page, and never leaves the state directory — <code>minissl ca key</code> prints it,
+  on the machine that holds that directory, to move it offline.</p>
+  <pre class="pem">{{.Data.PEM}}</pre>
+</section>
+{{end}}

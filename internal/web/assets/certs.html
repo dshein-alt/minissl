@@ -1,0 +1,44 @@
+{{define "content"}}
+<h1>Certificates <span class="muted">({{.Data.Total}})</span></h1>
+<p class="row">
+  <a class="btn primary" href="/certs/new">Issue a certificate</a>
+  <span class="muted">{{.Data.Active}} active · {{.Data.Revoked}} revoked ·
+  {{.Data.Expiring}} expiring in 30 days · {{.Data.Expired}} expired</span>
+</p>
+
+{{if not .Data.Rows}}
+<p class="panel muted">Nothing issued yet. <a href="/certs/new">Issue the first certificate</a>.</p>
+{{else}}
+<div class="scroll">
+<table class="rows">
+  <thead>
+    <tr><th>ID</th><th>Names</th><th>Serial</th><th>Valid until</th><th>Status</th></tr>
+  </thead>
+  <tbody>
+  {{range .Data.Rows}}
+    <tr>
+      <td data-label="ID">
+        <a class="mono strong" href="{{.Href}}">{{.ID}}</a>
+        {{if .Server}}<span class="badge" title="the API's own TLS certificate">server</span>{{end}}
+      </td>
+      <td data-label="Names" class="mono break">{{join .SANs ", "}}</td>
+      <td data-label="Serial" class="mono">{{.Serial}}</td>
+      <td data-label="Valid until">{{date .NotAfter}} <span class="muted">({{days .NotAfter}})</span></td>
+      <td data-label="Status">
+        {{if .Revoked}}
+          <span class="badge bad">revoked</span> <span class="muted small">{{.Reason}}</span>
+        {{else if .Expired}}
+          <span class="badge bad">expired</span>
+        {{else if .Expiring}}
+          <span class="badge warn">expiring</span>
+        {{else}}
+          <span class="badge ok">active</span>
+        {{end}}
+      </td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{end}}
+{{end}}
