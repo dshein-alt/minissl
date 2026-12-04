@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const leafClockSkew = 5 * time.Minute
+
 // IssueRequest describes a leaf certificate to create.
 type IssueRequest struct {
 	ID       string        // directory name under state/clients, defaults to the first SAN
@@ -138,12 +140,18 @@ func (c *CA) signAndStore(db *DB, base Record, sans SANs, lifetime time.Duration
 	serial := big.NewInt(db.NextSerial)
 	db.NextSerial++
 
-	notBefore := time.Now().UTC().Add(-5 * time.Minute) // clock skew allowance
+	now := time.Now().UTC()
+	// The validity starts five minutes in the past, the allowance for a clock a
+	// few minutes off, and runs a full lifetime from the moment of signing. Adding
+	// the lifetime to the backdated start would eat that allowance out of the
+	// certificate: a leaf asked for six minutes would come back with one minute
+	// left, already inside its own renewal window, and be reissued on the spot.
+	notBefore := now.Add(-leafClockSkew)
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               subject(base.CN),
 		NotBefore:             notBefore,
-		NotAfter:              notBefore.Add(lifetime).UTC(),
+		NotAfter:              now.Add(lifetime).UTC(),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
