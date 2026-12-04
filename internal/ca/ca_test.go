@@ -1,6 +1,7 @@
 package ca_test
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/pem"
@@ -155,7 +156,7 @@ func TestIssueSignsAUsableLeaf(t *testing.T) {
 	if leaf.Subject.CommonName != "api.local" {
 		t.Errorf("common name = %q, want api.local", leaf.Subject.CommonName)
 	}
-	if len(leaf.CRLDistributionPoints) != 1 || leaf.CRLDistributionPoints[0] != "http://localhost:19080/crl.pem" {
+	if len(leaf.CRLDistributionPoints) != 1 || leaf.CRLDistributionPoints[0] != "http://localhost:19080/crl.der" {
 		t.Errorf("CRL distribution points = %v, want the configured public URL", leaf.CRLDistributionPoints)
 	}
 	if leaf.KeyUsage&x509.KeyUsageCertSign != 0 {
@@ -183,6 +184,80 @@ func TestIssueSignsAUsableLeaf(t *testing.T) {
 	}
 	if n := strings.Count(string(res.ChainPEM), "BEGIN CERTIFICATE"); n != 2 {
 		t.Errorf("chain has %d certificates, want leaf + root", n)
+	}
+}
+
+// TestCRLDistributionPointServesDER is the interoperability property a client
+// depends on: it trusts the root, reads the CRL Distribution Point out of the
+// certificate, fetches that URL and hands the bytes straight to its CRL parser.
+// RFC 5280 §4.2.1.13 fixes what must be waiting there — DER, at an HTTP point —
+// so the point names crl.der and the bytes published under it parse as a CRL
+// with no decoding step in between. A point naming the PEM copy hands a client
+// ASCII armour its parser refuses, and revocation stays uncheckable through the
+// certificate: the list exists, and nobody can reach it.
+func TestCRLDistributionPointServesDER(t *testing.T) {
+	c, dir := newCA(t)
+
+	res, err := c.Issue(ca.IssueRequest{ID: "dp.local", SANs: []string{"dns:dp.local"}})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(derOf(t, res.CertPEM))
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if len(leaf.CRLDistributionPoints) != 1 {
+		t.Fatalf("distribution points = %v, want exactly one", leaf.CRLDistributionPoints)
+	}
+	point := leaf.CRLDistributionPoints[0]
+	if want := "http://localhost:19080/" + ca.FileCRLDER; point != want {
+		t.Fatalf("distribution point = %q, want %q", point, want)
+	}
+
+	// The bytes a client gets at that URL: the file the last path element names,
+	// which is what the server publishes under it.
+	raw, err := os.ReadFile(filepath.Join(dir, point[strings.LastIndex(point, "/")+1:]))
+	if err != nil {
+		t.Fatalf("the file the point names is not there: %v", err)
+	}
+	if blk, _ := pem.Decode(raw); blk != nil {
+		t.Errorf("the distribution point serves a PEM block (%q), not DER", blk.Type)
+	}
+	rl, err := x509.ParseRevocationList(raw)
+	if err != nil {
+		t.Fatalf("the bytes at the distribution point do not parse as a CRL: %v", err)
+	}
+	root, err := c.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.CheckSignatureFrom(root); err != nil {
+		t.Errorf("the list at the distribution point is not signed by the root: %v", err)
+	}
+
+	// The PEM copy stays published, carries the same list, and is reported as
+	// the copy it is — not as the distribution point.
+	pemRaw, err := os.ReadFile(filepath.Join(dir, ca.FileCRLPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(pemRaw)
+	if blk == nil || blk.Type != "X509 CRL" {
+		t.Fatalf("%s is not an X509 CRL PEM block", ca.FileCRLPEM)
+	}
+	if !bytes.Equal(blk.Bytes, raw) {
+		t.Error("the PEM copy and the DER at the distribution point are not the same list")
+	}
+
+	info, err := c.CurrentCRLInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.URL != point {
+		t.Errorf("CRLInfo.URL = %q, want the distribution point %q", info.URL, point)
+	}
+	if want := "http://localhost:19080/" + ca.FileCRLPEM; info.PEMURL != want {
+		t.Errorf("CRLInfo.PEMURL = %q, want %q", info.PEMURL, want)
 	}
 }
 
@@ -456,6 +531,32 @@ func TestCRLStalenessAndRefresh(t *testing.T) {
 	}
 	if err := c.VerifyCRL(); err != nil {
 		t.Errorf("VerifyCRL: %v", err)
+	}
+}
+
+// TestEnsureCRLRebuildsAMissingEncoding: the DER file is the one every
+// certificate advertises, so a state directory that lost it while the PEM copy
+// survived must not keep answering the distribution point with an error while
+// /crl.pem returns 200 — the one failure a client cannot see from the URL that
+// works.
+func TestEnsureCRLRebuildsAMissingEncoding(t *testing.T) {
+	c, dir := newCA(t)
+
+	for _, gone := range []string{ca.FileCRLDER, ca.FileCRLPEM} {
+		if err := os.Remove(filepath.Join(dir, gone)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.CRLDER(); err != nil {
+			t.Fatalf("CRLDER after %s went missing: %v", gone, err)
+		}
+		if _, err := c.CRLPEM(); err != nil {
+			t.Fatalf("CRLPEM after %s went missing: %v", gone, err)
+		}
+		for _, f := range []string{ca.FileCRLPEM, ca.FileCRLDER} {
+			if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+				t.Errorf("%s was not rebuilt after %s went missing: %v", f, gone, err)
+			}
+		}
 	}
 }
 

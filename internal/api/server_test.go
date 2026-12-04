@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -178,6 +180,88 @@ func TestCRLEndpointsArePublic(t *testing.T) {
 	}
 	if _, err := x509.ParseRevocationList(der); err != nil {
 		t.Errorf("the served DER CRL does not parse: %v", err)
+	}
+}
+
+// TestCRLDistributionPointIsFetchable walks the client's own path: read the CRL
+// Distribution Point out of an issued certificate, fetch it from the server, and
+// parse the answer as a CRL. The point is the only way a client that trusts the
+// root finds revocation on its own, so the URL in the certificate has to be a
+// URL of this server, serving DER, under the media type of a CRL.
+func TestCRLDistributionPointIsFetchable(t *testing.T) {
+	e := newEnv(t, "tok")
+
+	res, err := e.ca.Issue(ca.IssueRequest{ID: "dp.local", SANs: []string{"dns:dp.local"}})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	blk, _ := pem.Decode(res.CertPEM)
+	if blk == nil {
+		t.Fatal("the issued certificate is not PEM")
+	}
+	leaf, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if len(leaf.CRLDistributionPoints) != 1 {
+		t.Fatalf("distribution points = %v, want one", leaf.CRLDistributionPoints)
+	}
+	point := leaf.CRLDistributionPoints[0]
+	if !strings.HasSuffix(point, "/"+ca.FileCRLDER) {
+		t.Fatalf("distribution point %q is not the DER list", point)
+	}
+
+	// The test server stands in for the public URL the point was built from.
+	resp, err := http.Get(e.ts.URL + point[strings.LastIndex(point, ":19080")+len(":19080"):])
+	if err != nil {
+		t.Fatalf("fetch the distribution point: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET %s = %d", point, resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pkix-crl" {
+		t.Errorf("media type at the distribution point = %q, want application/pkix-crl", ct)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blk, _ := pem.Decode(body); blk != nil {
+		t.Errorf("the distribution point serves a PEM block (%q)", blk.Type)
+	}
+	rl, err := x509.ParseRevocationList(body)
+	if err != nil {
+		t.Fatalf("the bytes at the distribution point do not parse as a CRL: %v", err)
+	}
+	root, err := e.ca.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.CheckSignatureFrom(root); err != nil {
+		t.Errorf("the list at the distribution point is not signed by the root: %v", err)
+	}
+}
+
+// TestCRLDERSurvivesALostFile: the advertised endpoint regenerates the DER copy
+// when the state directory has lost it, so the distribution point written into
+// every certificate keeps answering even when only the PEM copy survived.
+func TestCRLDERSurvivesALostFile(t *testing.T) {
+	e := newEnv(t, "tok")
+
+	if _, err := e.ca.CRLDER(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(e.ca.Dir, ca.FileCRLDER)); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body := e.call(t, "GET", "/crl.der", nil, "")
+	if status != 200 {
+		t.Fatalf("GET /crl.der after the file went missing = %d, want 200", status)
+	}
+	if _, err := x509.ParseRevocationList(body); err != nil {
+		t.Errorf("the served DER does not parse: %v", err)
 	}
 }
 
@@ -528,8 +612,11 @@ func TestCAInfoEndpoint(t *testing.T) {
 	if v, exists := cfg["token"]; exists && v != "" && v != nil {
 		t.Error("GET /v1/ca leaked the API token")
 	}
-	if out["crl_url"] != "http://localhost:19080/crl.pem" {
-		t.Errorf("crl_url = %v", out["crl_url"])
+	if out["crl_url"] != "http://localhost:19080/crl.der" {
+		t.Errorf("crl_url = %v, want the DER list the certificates point at", out["crl_url"])
+	}
+	if out["crl_pem_url"] != "http://localhost:19080/crl.pem" {
+		t.Errorf("crl_pem_url = %v", out["crl_pem_url"])
 	}
 }
 

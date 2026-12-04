@@ -228,6 +228,9 @@ for f in ca.pem crl.pem crl.der; do
   grep -aq "PRIVATE KEY" "$WORK/pub.$f" && bad "/$f carries key material" || ok "/$f is public signed data"
 done
 openssl crl -in "$WORK/pub.crl.pem" -noout >/dev/null 2>&1 && ok "the public crl.pem parses as a CRL" || bad "crl.pem is not a CRL"
+openssl crl -inform DER -in "$WORK/pub.crl.der" -noout >/dev/null 2>&1 \
+  && ok "the public crl.der parses as a CRL, the encoding the distribution point serves" \
+  || bad "crl.der is not a CRL"
 
 # The two values of the issue form: every mutating form carries both.
 form_of "/certs/new" "/certs" && ok "the issue form carries a per-session value and a single-use one" \
@@ -344,8 +347,84 @@ fi
 [[ -f "$STATE/clients/db.local/key.pem" ]] && ok "the revoked client kept its key material" || bad "revocation deleted client material"
 
 CRLDP=$(echo "$TEXT" | grep -A2 "CRL Distribution Points" | grep -o 'http://[^)]*' | head -1)
-[[ "$CRLDP" == "http://127.0.0.1:$HTTP_PORT/crl.pem" ]] \
+[[ "$CRLDP" == "http://127.0.0.1:$HTTP_PORT/crl.der" ]] \
   && ok "the leaf advertises $CRLDP" || bad "unexpected CRL Distribution Point: $CRLDP"
+
+# The point a leaf advertises is the only way a client that trusts the root
+# reaches revocation on its own, so it is checked the way a client checks it:
+# read the URL out of the certificate, fetch it, and verify the leaf with what
+# comes back. RFC 5280 §4.2.1.13 fixes the encoding that must be waiting there:
+# DER, the bytes a client hands its CRL parser with no decoding step between.
+# Handing openssl the local PEM file, as the checks above do, proves the list
+# works and leaves the URL in the certificate untested.
+if curl -fsS "$CRLDP" -o "$WORK/crl-from-cert.der"; then
+  ok "a client reaches the list through the certificate alone"
+else
+  bad "the CRL Distribution Point of the leaf is not fetchable"
+fi
+openssl crl -inform DER -in "$WORK/crl-from-cert.der" -noout >/dev/null 2>&1 \
+  && ok "the bytes at the point are DER, as RFC 5280 requires" || bad "the distribution point does not serve DER"
+openssl crl -inform DER -in "$WORK/crl-from-cert.der" -CAfile "$WORK/ca.pem" -noout >/dev/null 2>&1 \
+  && ok "the discovered CRL is signed by the root" || bad "the discovered CRL is not signed by the root"
+curl -fsSI "$CRLDP" | grep -qi 'content-type: *application/pkix-crl' \
+  && ok "the point answers as a CRL (application/pkix-crl)" || bad "the distribution point answers with another media type"
+
+# The one decoding step openssl asks for that a DER client does not have: -CRLfile
+# wants PEM. The list a client fetched is the same list, in the other encoding.
+openssl crl -inform DER -in "$WORK/crl-from-cert.der" -outform PEM -out "$WORK/crl-from-cert.pem" 2>/dev/null
+if openssl verify -crl_check -CAfile "$WORK/ca.pem" -CRLfile "$WORK/crl-from-cert.pem" "$WORK/db.pem" >/dev/null 2>&1; then
+  bad "openssl accepted the revoked certificate with the discovered CRL"
+else
+  ok "the CRL discovered through the certificate rejects the revoked leaf"
+fi
+if openssl verify -crl_check -CAfile "$WORK/ca.pem" -CRLfile "$WORK/crl-from-cert.pem" "$CERT" >/dev/null 2>&1; then
+  ok "and accepts the leaf that is not on it"
+else
+  bad "the discovered CRL rejects a certificate that is not on it"
+fi
+openssl crl -in "$WORK/crl.pem" -outform DER 2>/dev/null | cmp -s - "$WORK/crl-from-cert.der" \
+  && ok "the point serves the same list as /crl.pem, in the other encoding" \
+  || bad "the DER at the point and the served PEM are not the same list"
+
+# The check Go's standard library leaves to the caller, as an application does
+# it: x509.VerifyOptions has no CRL field and no revocation check exists in the
+# library, so the client reads the point out of the certificate, fetches it and
+# answers from the list. examples/revoked is that code, run here against the
+# live server over the URL in the certificate. The binary is built rather than
+# started with `go run`, which collapses every non-zero status of the program to
+# 1 and would erase the difference the program exists to make: 1 revoked, 0 it
+# stands, 2 the check could not be made.
+if command -v go >/dev/null 2>&1; then
+  if go build -o "$WORK/revoked" ./examples/revoked; then
+    "$WORK/revoked" -ca "$WORK/ca.pem" "$WORK/db.pem" >"$WORK/go-revoked.log" 2>&1
+    rc=$?
+    [[ "$rc" == "1" ]] \
+      && ok "the Go example rejects the revoked leaf through the point (exit 1)" \
+      || bad "the Go example returned $rc for the revoked leaf, want 1: $(tail -1 "$WORK/go-revoked.log")"
+    grep -q "revoked      yes" "$WORK/go-revoked.log" \
+      || bad "the Go example gave no answer: $(tail -1 "$WORK/go-revoked.log")"
+
+    "$WORK/revoked" -ca "$WORK/ca.pem" "$CERT" >"$WORK/go-active.log" 2>&1
+    rc=$?
+    [[ "$rc" == "0" ]] \
+      && ok "the Go example accepts the leaf that stands (exit 0)" \
+      || bad "the Go example returned $rc for a leaf that is not revoked, want 0: $(tail -1 "$WORK/go-active.log")"
+
+    # A list that cannot be reached is a check that could not be made, which is
+    # not the answer "not revoked": a script that cannot tell the two apart lets
+    # a dead CA server wave every certificate through.
+    "$WORK/revoked" -ca "$WORK/ca.pem" -crl "$WORK/no-such-crl.der" "$CERT" \
+      >"$WORK/go-gone.log" 2>&1
+    rc=$?
+    [[ "$rc" == "2" ]] \
+      && ok "an unreachable list is a failed check, not a pass (exit 2)" \
+      || bad "the Go example returned $rc for an unreachable list, want 2: $(tail -1 "$WORK/go-gone.log")"
+  else
+    bad "the Go example does not build"
+  fi
+else
+  note "go is not installed: the examples/revoked check is skipped"
+fi
 
 # ------------------------------------------------------------------ 8. renew
 step "8. renew"

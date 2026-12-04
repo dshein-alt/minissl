@@ -126,6 +126,7 @@ func (c *CA) crlInfo(db *DB) CRLInfo {
 		Revoked:    revoked,
 		Path:       c.path(FileCRLPEM),
 		URL:        c.crlURL(),
+		PEMURL:     c.crlPEMURL(),
 		Stale:      db.CRLUpdate.IsZero() || time.Now().UTC().After(db.CRLNext),
 	}
 }
@@ -158,18 +159,31 @@ func (c *CA) RefreshCRL() (*CRLInfo, error) {
 
 // EnsureCRL regenerates the CRL when it is missing or past its NextUpdate, so
 // a server that was stopped for a week never serves an expired list.
+//
+// Both encodings are checked, not just the PEM one: the DER file is the bytes
+// every certificate advertises, and a state directory that lost crl.der while
+// crl.pem survived would go on answering the distribution point with an error
+// while the PEM endpoint returned 200 — the one failure mode a client cannot
+// see from the URL that works.
 func (c *CA) EnsureCRL() (*CRLInfo, error) {
 	info, err := c.currentCRLInfo()
 	if err != nil {
 		return nil, err
 	}
-	if _, statErr := os.Stat(c.path(FileCRLPEM)); statErr != nil || info.Stale {
+	for _, f := range []string{FileCRLPEM, FileCRLDER} {
+		if _, statErr := os.Stat(c.path(f)); statErr != nil {
+			return c.RefreshCRL()
+		}
+	}
+	if info.Stale {
 		return c.RefreshCRL()
 	}
 	return info, nil
 }
 
-// CRLPEM returns the CRL in PEM form, what GET /crl.pem serves.
+// CRLPEM returns the CRL in PEM form, what GET /crl.pem serves: the encoding
+// of the file on disk, for openssl -CRLfile and for reading by eye. It is not
+// the encoding of the CRL Distribution Point, which is DER.
 func (c *CA) CRLPEM() ([]byte, error) {
 	if _, err := c.EnsureCRL(); err != nil {
 		return nil, err
@@ -181,8 +195,9 @@ func (c *CA) CRLPEM() ([]byte, error) {
 	return raw, nil
 }
 
-// CRLDER returns the CRL in DER form, the form TLS clients fetch from a CRL
-// Distribution Point.
+// CRLDER returns the CRL in DER form, the encoding a client finds at the CRL
+// Distribution Point of a certificate (RFC 5280 §4.2.1.13), so GET /crl.der is
+// the URL that a leaf advertises.
 func (c *CA) CRLDER() ([]byte, error) {
 	if _, err := c.EnsureCRL(); err != nil {
 		return nil, err

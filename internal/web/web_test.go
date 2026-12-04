@@ -753,6 +753,9 @@ func TestCAOwnKeysAreNeverServed(t *testing.T) {
 	// list and nothing else.
 	_, crl := e.get(t, "/crl")
 	mustContain(t, crl, "Download crl.pem", "Download crl.der", "no separate CRL key")
+	// The point every certificate advertises is the DER one, and the page says
+	// so: a client fetches that URL and hands the bytes to its CRL parser.
+	mustContain(t, crl, "Distribution point", "/crl.der", "RFC 5280")
 	for _, m := range regexp.MustCompile(`href="([^"]*)"`).FindAllStringSubmatch(crl, -1) {
 		if strings.Contains(strings.ToLower(m[1]), "key") {
 			t.Errorf("the CRL page links to a key: %s", m[1])

@@ -59,8 +59,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		"version": buildVersion(),
 		"public": []string{
 			"GET  /ca.pem    root CA certificate, PEM (install this on clients)",
+			"GET  /crl.der   certificate revocation list, DER (the CRL Distribution Point of a leaf)",
 			"GET  /crl.pem   certificate revocation list, PEM",
-			"GET  /crl.der   certificate revocation list, DER",
 			"GET  /healthz   liveness",
 		},
 		"authenticated": []string{
@@ -214,8 +214,12 @@ func (s *Server) handleCAInfo(w http.ResponseWriter, r *http.Request) {
 		"crl":        info,
 		"certs":      map[string]int{"active": active, "revoked": revoked, "total": len(certs)},
 		"public_url": s.publicURL,
-		"crl_url":    s.publicURL + "/crl.pem",
-		"config":     s.ca.Config(),
+		// crl_url is the CRL Distribution Point the certificates advertise, so it
+		// is the DER one: RFC 5280 §4.2.1.13 wants DER at an HTTP point. The PEM
+		// copy is named next to it for the clients that want to read the list.
+		"crl_url":     s.publicURL + "/" + ca.FileCRLDER,
+		"crl_pem_url": s.publicURL + "/" + ca.FileCRLPEM,
+		"config":      s.ca.Config(),
 	})
 }
 

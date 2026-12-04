@@ -101,6 +101,7 @@ type CRLInfo struct {
 	Revoked    int       `json:"revoked"`
 	Path       string    `json:"path"`
 	URL        string    `json:"url,omitempty"`
+	PEMURL     string    `json:"pem_url,omitempty"`
 	Stale      bool      `json:"stale"`
 }
 

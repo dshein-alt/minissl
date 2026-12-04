@@ -10,7 +10,8 @@
       <dt>Next update</dt><dd>{{if .Data.Info}}{{time .Data.Info.NextUpdate}} <span class="muted">({{ago .Data.Info.NextUpdate}})</span>{{end}}</dd>
       <dt>Entries</dt><dd>{{if .Data.Info}}{{.Data.Info.Revoked}}{{end}}
         {{if .Data.Info}}{{if .Data.Info.Stale}} <span class="badge bad">stale</span>{{end}}{{end}}</dd>
-      <dt>URL</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.URL}}{{end}}</dd>
+      <dt>Distribution point</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.URL}}{{end}}</dd>
+      <dt>PEM copy</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.PEMURL}}{{end}}</dd>
       <dt>File</dt><dd class="mono break">{{if .Data.Info}}{{.Data.Info.Path}}{{end}}</dd>
     </dl>
     <p class="row">
@@ -18,8 +19,11 @@
       <a class="btn" href="/crl.der" download>Download crl.der</a>
     </p>
     <p class="muted small">The list is signed by the root key — the same key that signs
-    certificates, there is no separate CRL key. These two files are the signed list, in the two
-    encodings a client asks for; the key that signed them is not on this page, or on any other.</p>
+    certificates, there is no separate CRL key. The distribution point every certificate
+    advertises is the DER one: RFC 5280 §4.2.1.13 wants DER at an HTTP point, because a client
+    fetches that URL and feeds the bytes to its CRL parser with nothing in between. The PEM copy
+    is the same list for <code>openssl -CRLfile</code> and for reading by eye. The key that
+    signed them is not on this page, or on any other.</p>
   </section>
 
   <section class="panel">

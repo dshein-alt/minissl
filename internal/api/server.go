@@ -140,7 +140,7 @@ func (s *Server) Run(ctx context.Context) error {
 		"http", "http://"+addrString(httpLn.Addr()),
 		"https", "https://"+addrString(httpsLn.Addr()),
 		"ca_pem", "/ca.pem",
-		"crl", "/crl.pem",
+		"crl", "/crl.der (the distribution point), /crl.pem",
 		"ui", uiState(s.web != nil, httpLn.Addr()),
 		"auth", s.authState())
 

@@ -36,7 +36,24 @@ type IssueResult struct {
 
 // crlURL is the CRL Distribution Point baked into issued certificates, so a
 // client that trusts the root can find the revocation list on its own.
+//
+// It names the DER file, not the PEM one: RFC 5280 §4.2.1.13 says the encoding
+// at an HTTP distribution point is DER, because the client that fetches the URL
+// hands the bytes straight to its CRL parser with no decoding step in between.
+// A list served as PEM at the point a client goes to is a point that returns
+// bytes no client asks for, so revocation stays uncheckable. The PEM copy is
+// still served at /crl.pem for openssl -CRLfile and for humans.
 func (c *CA) crlURL() string {
+	base := strings.TrimRight(c.cfg.PublicURL, "/")
+	if base == "" {
+		base = DefaultPublicURL
+	}
+	return base + "/" + FileCRLDER
+}
+
+// crlPEMURL is the same list in the encoding a human or the openssl command
+// line asks for; it is not the distribution point.
+func (c *CA) crlPEMURL() string {
 	base := strings.TrimRight(c.cfg.PublicURL, "/")
 	if base == "" {
 		base = DefaultPublicURL

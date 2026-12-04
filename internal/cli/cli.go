@@ -859,6 +859,11 @@ func runCRL(args []string) int {
 		return exitOK
 	}
 	fmt.Printf("crl          %s\n", info.Path)
+	if info.URL != "" {
+		// The URL every certificate advertises, DER as RFC 5280 §4.2.1.13 wants
+		// it at a distribution point: what a client reaches, not what is on disk.
+		fmt.Printf("point        %s\n", info.URL)
+	}
 	fmt.Printf("number       %d\n", info.Number)
 	fmt.Printf("updated      %s, next update %s%s\n", fmtTime(info.LastUpdate), fmtTime(info.NextUpdate), staleMark(info.Stale))
 	fmt.Printf("revoked      %d\n", info.Revoked)
