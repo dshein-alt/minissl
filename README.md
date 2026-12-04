@@ -34,8 +34,9 @@
 A tiny certificate authority for local and test environments.
 
 It creates one self-signed root CA, issues TLS certificates for hostnames and
-IP addresses, revokes them and publishes a signed CRL — over a CLI and a
-token-authenticated HTTP/HTTPS API. The point is that every machine in a test
+IP addresses, revokes them and publishes a signed CRL — over a CLI, a
+token-authenticated HTTP/HTTPS API and a browser interface that ships no
+JavaScript. The point is that every machine in a test
 setup installs **one** root certificate, and after that any certificate this
 tool issues is trusted by `curl`, browsers, nginx, Go, Python and OpenSSL
 without any further configuration.
@@ -50,7 +51,7 @@ ship it, and there is no warranty of any kind. See [License](#license).
 
 ```
 minissl ca init --public-url http://ca.internal:19080     # one root CA
-minissl serve                                             # :19080 HTTP, :19443 HTTPS
+minissl serve                                             # :19080 HTTP, :19443 HTTPS, UI on /
 minissl issue api.local --san dns:api.local --san ip:127.0.0.1
 minissl revoke api.local --reason keyCompromise           # publishes a new CRL
 curl -fsS http://ca.internal:19080/ca.pem -o ca.pem       # distribute the root
@@ -63,6 +64,7 @@ curl -fsS http://ca.internal:19080/ca.pem -o ca.pem       # distribute the root
 - [Trust the root CA](#trust-the-root-ca)
 - [CLI](#cli)
 - [HTTP and HTTPS API](#http-and-https-api)
+- [Web interface](#web-interface)
 - [Revocation and the CRL](#revocation-and-the-crl)
 - [State directory](#state-directory)
 - [Configuration](#configuration)
@@ -125,6 +127,10 @@ curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
 
 The response carries `key_pem`, `cert_pem`, `chain_pem` and `ca_pem`, so a
 client needs nothing but the token to get a working certificate.
+
+Open `http://ca.internal:19080/` and log in with that same token to do all of
+this in a browser — the root certificate, issuing, revocation, downloads — with
+no JavaScript anywhere. See [Web interface](#web-interface).
 
 ## Trust the root CA
 
@@ -223,7 +229,7 @@ Every command accepts `--state DIR` (before or after the command name) and
 | `show <id>` | one certificate; `--cert`, `--chain`, `--key` print PEM |
 | `crl` | show the CRL and verify its signature; `--refresh` regenerates it |
 | `token` | print the API token; `--rotate` replaces it, `--set T` sets it |
-| `serve` | serve the HTTP and HTTPS API |
+| `serve` | serve the HTTP and HTTPS API, with the web interface on `/` (`--no-web` to drop it) |
 | `version` | print the version |
 
 Useful flags:
@@ -237,13 +243,17 @@ issue     --san dns:api.local --san ip:127.0.0.1 --cn NAME --lifetime 825d
 revoke    --reason keyCompromise
 renew     --lifetime 825d
 serve     --http ADDR --https ADDR --token T --public-url URL --server-san NAME
-          --log-level info
+          --log-level info --no-web
 ```
 
 Subject alternative names are `dns:x`, `ip:x`, `email:x`, `uri:x`; a bare
 value is guessed (`--san 10.0.0.5` is an IP, `--san api.local` is a DNS name).
 Wildcards work (`--san '*.svc.local'`). Lifetimes are `825`, `825d`, `2w`,
-`720h` — a bare number is days.
+`720h` — a bare number is days. A certificate is valid for that whole span from
+the moment it is signed; `notBefore` sits five minutes in the past as an allowance
+for clocks that disagree, which is leeway behind and never a debt taken out of the
+lifetime — a six-minute certificate that starts with one minute left is already
+inside its own renewal window and would be replaced the moment it is issued.
 
 `ca init --force` replaces an existing CA. Nothing is deleted: the old root
 key, database, CRL and client material move to `state/archive/<timestamp>/`.
@@ -265,16 +275,17 @@ Public, no token:
 | `GET /crl.pem` | the current CRL, PEM |
 | `GET /crl.der` | the current CRL, DER (the form a CRL Distribution Point points at) |
 | `GET /healthz` | liveness, CRL number and staleness |
-| `GET /` | endpoint index |
+| `GET /` | endpoint index, with `--no-web`; the browser interface holds `/` when it is on |
 
 Authenticated with `Authorization: Bearer <token>` (or `X-Minissl-Token`):
 
 | endpoint | what |
 |---|---|
+| `GET /v1` | endpoint index |
 | `GET /v1/ca` | root summary, CRL state, certificate counts, config (token redacted) |
 | `GET /v1/certs` | list all certificates |
 | `POST /v1/certs` | issue: `{"id","cn","sans":[...],"lifetime_days":N}` → key, cert, chain, ca |
-| `GET /v1/certs/{id}` | detail; `?include=cert,chain,key,ca` adds PEM bodies |
+| `GET /v1/certs/{id}` | detail; `?include=cert,chain,key,ca` adds PEM bodies (no key for the CA's own leaf) |
 | `DELETE /v1/certs/{id}` | revoke; `?reason=keyCompromise` |
 | `POST /v1/certs/{id}/renew` | renew, keeping the client's key |
 | `POST /v1/revoke` | revoke by body `{"id","reason"}` |
@@ -283,10 +294,11 @@ Authenticated with `Authorization: Bearer <token>` (or `X-Minissl-Token`):
 | `POST /v1/crl/refresh` | regenerate the CRL |
 
 Errors are JSON: `{"error":{"code":"already_exists","message":"..."}}`, with
-`400` for validation, `401` for a missing or bad token, `404` for an unknown
-id, `409` for a duplicate or reserved id, `410` for a double revoke, `503`
-when the server has no token configured (in which case `/v1` refuses to run at
-all, while `/ca.pem` and `/crl.pem` keep working).
+`400` for validation, `401` for a missing or bad token, `404` for an unknown id,
+`405` with an `Allow` header for a known path under another method, `409` for a
+duplicate or reserved id, `410` for a double revoke, `503` when the server has no
+token configured (in which case `/v1` refuses to run at all, while `/ca.pem` and
+`/crl.pem` keep working).
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
@@ -296,6 +308,137 @@ curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
 curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" \
   'https://ca.internal:19443/v1/certs/api.local?reason=keyCompromise'
 ```
+
+## Web interface
+
+`minissl serve` also serves a browser interface **on the root of both listeners**:
+`http://ca.internal:19080/` and `https://ca.internal:19443/`. It is a view of the
+API — every page is one of the documented calls, and nothing on a page does what
+the API cannot — so it covers the whole surface: the root certificate, the
+certificate database, issuing, revocation, renewal, the CRL and the state of the
+server.
+
+The API keeps every path it has always had, and ServeMux matches them more
+specifically than the interface's `/`: `/healthz`, `/ca.pem`, `/crl.pem`,
+`/crl.der` and `/v1/*` are unchanged. The JSON endpoint index, which used to
+answer on `/`, is on **`GET /v1`** while the interface holds `/`.
+
+There is **no JavaScript**: a page is a form, a link and a reload, so the
+interface works with scripts blocked and can be driven with `curl`. The layout
+is fluid and mobile-first: one column on a phone, tables turning into cards
+under 720px, 44px tap targets, 16px inputs so a phone does not zoom the field.
+
+| page | what it does |
+|---|---|
+| `/` | root summary, certificate counts, CRL state, server state |
+| `/ca` | the root certificate: subject, public key, validity, fingerprint, PEM, download |
+| `/certs` | every certificate, with status and expiry warnings |
+| `/certs/new` | issue: names, id, common name, lifetime → the key, shown once. One name per line: nothing inside a line splits a value, so `uri:https://x.test/a,b` and `email:"a b"@example.test` each stay one name |
+| `/certs/{id}` | one certificate: record, PEM, downloads, revoke / unrevoke / renew |
+| `/certs/id/{id}` | the same page, for any id: the form owns `/certs/new`, so a certificate carrying that id — which the CA derives from a `dns:new` name when the field is blank — is read here |
+| `/certs/{id}/file/{name}` | download `cert.pem`, `chain.pem` or `ca.pem`, plus `key.pem` of a client certificate |
+| `/crl` | CRL number, validity, staleness, the revoked serials, a refresh button |
+| `/status` | version, uptime, listeners, configuration (token redacted), endpoint list |
+
+### Logging in
+
+A page with no scripts cannot set an `Authorization` header, so the login form
+takes **the same API token** and the server answers with a session cookie:
+
+```
+POST /login   token=<api token>   ->  303, Set-Cookie: minissl_session=…
+```
+
+The cookie is `HttpOnly`, `SameSite=Strict`, scoped to `/`, and `Secure` when the
+request arrived over TLS. Its value is an HMAC-signed ticket — a nonce and a
+validity window — signed with a key derived from the per-process secret **and the
+API token**, and never written to disk: 12 hours of idle time, 24 hours at most,
+sliding as you work. **Log out** drops it. An `Authorization: Bearer <token>`
+header on an interface path is accepted as well, which keeps scripted links
+working.
+
+Because the ticket is signed with the token, a token rotated with
+`minissl token --rotate` ends every browser session **on the next request**: the
+tickets it signed stop verifying, rather than living out the rest of their 24
+hours. The new token signs a browser in immediately.
+
+Because a cookie authenticates a browser on its own, every mutating form carries
+two values, and a form posted without them is refused with `403`:
+
+| field | what it proves |
+|---|---|
+| `_csrf` | the request came from a page this session was shown (cross-site posts cannot set it) |
+| `_form` | this is the first submission of *this* form: it is bound to the session, to the page's action and to one rendering of the page, and is spent when used |
+
+`_form` is what stops a resubmission — the browser's "resend the form?" prompt
+after a reload of a result page — from issuing a second certificate or renewing
+over the one the user just downloaded. Reloading the page and submitting is a
+fresh form and works. A caller authenticated with an `Authorization` header posts
+by hand and needs neither value, as on the API.
+
+### From the shell
+
+```sh
+BASE=http://ca.internal:19080
+JAR=$(mktemp)
+curl -fsS -c "$JAR" -X POST --data-urlencode "token=$TOKEN" "$BASE/login"
+curl -fsS -b "$JAR" "$BASE/certs"                                          # the list
+
+# A mutation needs both form values of the page the form is on.
+form() { # form PAGE ACTION -> sets CSRF and FORM
+  local body; body=$(curl -fsS -b "$JAR" "$BASE$1")
+  CSRF=$(printf '%s' "$body" | sed -n 's/.*name="_csrf" value="\([0-9a-f]*\)".*/\1/p' | head -1)
+  FORM=$(printf '%s' "$body" | grep -o "name=\"_form\" value=\"[^\"]*|$2|[^\"]*\"" | sed 's/.*value="//; s/"$//')
+}
+
+form /certs/new /certs
+curl -fsS -b "$JAR" -X POST --data-urlencode "id=web.local" \
+     --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" \
+     --data-urlencode "sans=dns:web.local
+ip:127.0.0.1" "$BASE/certs"                                                # issue
+curl -fsS -b "$JAR" "$BASE/certs/web.local/file/key.pem" -o key.pem
+
+form /certs/web.local /certs/web.local/revoke
+curl -fsS -b "$JAR" -X POST --data-urlencode "reason=keyCompromise" \
+     --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" \
+     "$BASE/certs/web.local/revoke"                                        # revoke
+```
+
+The root certificate page links to the public `/ca.pem`, so installing the root
+needs no session at all; the same goes for `/crl.pem` and `/crl.der`.
+
+`minissl serve --no-web` serves the API alone: no interface page is routed, and
+`/` goes back to being the JSON index. Nothing else changes.
+
+### What is never served
+
+The root private key signs the certificates **and** the CRL — there is no separate
+CRL key — and it is on no page, in no link and in no download, on either
+interface. The public `/ca.pem`, `/crl.pem` and `/crl.der` are signed artefacts,
+which is all the server publishes for the CA side.
+
+The CA's own TLS leaf (`/certs/server`, record `server`) is CA-side material too:
+its certificate and chain are offered, and its key is refused — `403` from
+`/certs/server/file/key.pem`, and `403` from `GET /v1/certs/server?include=key`;
+renewing it returns the new certificate and no `key_pem`. `minissl ca key`, on the
+machine holding the state directory, is the only way to read a CA-side key.
+
+A client certificate does offer its key, because handing a client a key is the
+point of a test CA and `POST /v1/certs` returns the same key.
+
+### Headers
+
+Every interface response carries
+
+```
+Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self';
+                         form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+X-Frame-Options: DENY   X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer   Cache-Control: no-store
+```
+
+The pages show private keys, so nothing here is cacheable, and the one embedded
+stylesheet is the only subresource a page loads.
 
 ## Revocation and the CRL
 
@@ -427,9 +570,16 @@ minissl ca san --remove ip:10.88.13.52
 minissl serve --server-san dns:ca.example --server-san ip:10.88.13.52
 ```
 
-The leaf is reissued automatically when it is missing, revoked, expiring within
-30 days, or when a name that is configured is absent from the certificate in
-service — for DNS names and for addresses alike. Removing a name shrinks the
+The leaf is reissued automatically when it is missing, revoked, nearing expiry,
+or missing a configured name or address. Its renewal window is the last third
+of its lifetime after signing, capped at 30 days. A one-minute leaf, for example,
+enters its renewal window 40 seconds after signing.
+
+The listener caches the leaf for an hour, and drops that cache the moment the file
+on disk changes — a renewal from the CLI, the API or the interface is serving its
+new serial on the next handshake, with no restart. The cache is never kept past
+the deadline of the leaf inside it, so a leaf renewed for fifteen minutes is not
+presented past its expiry. Removing a name shrinks the
 configuration; the certificate in service keeps the old names until its next
 reissue (`minissl renew server` forces one), which is harmless: an extra name
 on a leaf is not a security problem, a missing one is.
@@ -469,8 +619,25 @@ behind it.
 - **HTTPS of the API** is signed by this CA, so a client that installed the
   root verifies the API without flags. Plain HTTP on `:19080` is offered for
   scripted issuance on a trusted network; use `:19443` when the network is not.
-- The token is compared in constant time; requests are logged without
+- **The token is compared in constant time**; requests are logged without
   credentials.
+- **The web interface is the API in another skin.** It logs in with the same
+  token, shows the same private keys, and is served on the same listeners —
+  plain HTTP on `:19080` included, where the token crosses the wire in clear
+  text. Use `:19443` when the network is not trusted, and `--no-web` when no
+  browser needs to be involved. The session cookie is `HttpOnly`,
+  `SameSite=Strict` and `Secure` over TLS, mutating forms carry a per-session
+  CSRF value and a single-use value, the pages send the headers above, and there
+  is no JavaScript to inject. The interface has no separate credential: whoever
+  holds the API token holds the interface. Session tickets are signed with that
+  token, so `minissl token --rotate` ends every browser session at once.
+- **No CA-side key is served, on either interface.** The root key — the key that
+  signs certificates and the CRL alike, there is no separate CRL key — is
+  reachable only through `minissl ca key`, on the machine holding the state
+  directory. The CA's own TLS leaf key is refused with `403` by the interface and
+  by `GET /v1/certs/server?include=key` alike, and renewing that leaf returns no
+  `key_pem`. Client keys are served, by design: that is what the API does with
+  them.
 
 ## Limitations
 
@@ -552,6 +719,7 @@ config.json.example  a documented starting point for state/config.json
 packaging/systemd/   a user service unit
 internal/ca/         the CA: root, issuance, revocation, CRL, state, locking
 internal/api/        the HTTP/HTTPS API: routing, auth, handlers
+internal/web/        the browser interface: templates, session, no JavaScript
 internal/cli/        the command line: flags, commands, output
 scripts/e2e.sh       end-to-end: CLI + API + openssl as an independent verifier
 ```
@@ -568,8 +736,11 @@ revocation puts the right serial and reason code on a CRL signed by the root,
 renewal supersedes the old serial, revoked client material survives, serials
 stay unique under 24 concurrent issuances, and the server leaf follows the
 configured public URL. The API tests cover auth, the public endpoints, the
-issue/revoke flow, validation and status codes. `scripts/e2e.sh` repeats the
-whole story through the CLI, the API and `openssl verify -crl_check`.
+issue/revoke flow, validation and status codes. The web tests drive a real
+server over HTTP with a cookie jar: login, the session ticket and its signature,
+the CSRF value, every page, every download, and the fact that no page ships a
+script. `scripts/e2e.sh` repeats the whole story through the CLI, the API, the
+web interface and `openssl verify -crl_check`.
 
 ## License
 
