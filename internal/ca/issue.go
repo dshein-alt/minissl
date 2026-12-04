@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -14,6 +15,98 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrServerKeyForbidden refuses the private key of the CA's own TLS leaf. It is
+// a sentinel so a caller can map it to a fixed refusal without matching on the
+// text of an error, and so the guard is provable with errors.Is.
+var ErrServerKeyForbidden = errors.New("the private key of the CA's own certificate is not served")
+
+// LeafMaterialOptions selects which PEM files of one leaf ReadLeafMaterial
+// opens. The zero value reads the record alone and opens no PEM file at all, so
+// a metadata-only read cannot be slowed down, blocked or defeated by a file.
+type LeafMaterialOptions struct {
+	Cert  bool
+	Key   bool
+	Chain bool
+}
+
+// LeafMaterial carries the PEM files LeafMaterialOptions selected; an
+// unselected field stays nil.
+type LeafMaterial struct {
+	CertPEM  []byte
+	KeyPEM   []byte
+	ChainPEM []byte
+}
+
+// ReadLeafMaterial returns one record and exactly the PEM files that are asked
+// for, and nothing else.
+//
+// It exists because Bundle opens all three files of a client on every call: a
+// caller that wants the metadata, or the certificate alone, has no reason to
+// read a private key, and no way to be refused one. Here the selection is made
+// by the caller and enforced here: the key of the CA's own leaf is refused
+// before any file is opened, by the id and by the kind of the record, so the
+// guard belongs to the read and not to the good intentions of the caller.
+//
+// The record lookup and the reads happen in one view, under the state lock, so
+// the metadata and the bytes describe the same moment: a renewal landing
+// between them cannot pair a new serial with an old certificate.
+//
+// A selected file that is gone reports ErrNotFound; an unselected one is never
+// opened, so a client directory missing a key does not stop a public read.
+func (c *CA) ReadLeafMaterial(id string, opts LeafMaterialOptions) (*Record, LeafMaterial, error) {
+	// The id is validated before it reaches the filesystem: it names a
+	// directory, and the database lookup is the authority on which ids exist.
+	if err := validID(id); err != nil {
+		return nil, LeafMaterial{}, err
+	}
+	var (
+		rec *Record
+		mat LeafMaterial
+	)
+	err := c.view(func(db *DB) error {
+		r, ok := db.Certs[id]
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		cp := *r
+		rec = &cp
+		if opts.Key && (id == IDServer || cp.Kind == KindServer) {
+			return fmt.Errorf("%w: %s", ErrServerKeyForbidden, id)
+		}
+		dir := c.ClientDir(id)
+		read := func(name string) ([]byte, error) {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if os.IsNotExist(err) {
+				// The file name, never the path: a caller that shows this to a
+				// client shows a missing file, not the layout of the state directory.
+				return nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+			}
+			return raw, err
+		}
+		var err error
+		if opts.Key {
+			if mat.KeyPEM, err = read(FileKey); err != nil {
+				return err
+			}
+		}
+		if opts.Cert {
+			if mat.CertPEM, err = read(FileCert); err != nil {
+				return err
+			}
+		}
+		if opts.Chain {
+			if mat.ChainPEM, err = read(FileChain); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, LeafMaterial{}, err
+	}
+	return rec, mat, nil
+}
 
 const leafClockSkew = 5 * time.Minute
 
@@ -459,7 +552,8 @@ func (c *CA) List() ([]*Record, error) {
 	return out, nil
 }
 
-// Bundle returns the stored PEM files of a client.
+// Bundle returns the stored PEM files of a client: all three, always. A caller
+// that needs a selection, or the metadata alone, uses ReadLeafMaterial.
 func (c *CA) Bundle(id string) (keyPEM, certPEM, chainPEM []byte, err error) {
 	if _, err := c.Get(id); err != nil {
 		return nil, nil, nil, err
