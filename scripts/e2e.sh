@@ -27,7 +27,9 @@ note() { printf '       %s\n' "$*"; }
 cleanup() {
   if [[ -n "$SRV_PID" ]]; then kill "$SRV_PID" 2>/dev/null || true; fi
   if [[ -n "$APP_PID" ]]; then kill "$APP_PID" 2>/dev/null || true; fi
-  rm -rf "$WORK"
+  # KEEP=1 leaves the state directory, the logs and the downloaded material
+  # behind, so a failure can be inspected after the run.
+  if [[ "${KEEP:-0}" == "1" ]]; then note "kept $WORK"; else rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
 
@@ -56,6 +58,15 @@ TOKEN=$("${M[@]}" token 2>/dev/null | head -1)
 
 # ------------------------------------------------------------------ 2. serve
 step "2. serve the API over HTTP and HTTPS"
+# The script talks to fixed ports, so refuse to run over a server that is not
+# ours: a squatter on :19080 answers with another CA and another token, and every
+# check downstream then fails against the wrong process.
+for p in "$HTTP_PORT" "$HTTPS_PORT"; do
+  if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/healthz" 2>/dev/null; then
+    echo "e2e: something already serves :$p — stop it, or run with HTTP_PORT/HTTPS_PORT set" >&2
+    exit 2
+  fi
+done
 MINISSL_STATE="$STATE" "${M[@]}" serve \
   --http "127.0.0.1:$HTTP_PORT" --https "127.0.0.1:$HTTPS_PORT" >"$WORK/serve.log" 2>&1 &
 SRV_PID=$!
@@ -63,8 +74,13 @@ for _ in $(seq 1 60); do
   curl -fsS "http://127.0.0.1:$HTTP_PORT/healthz" >/dev/null 2>&1 && break
   sleep 0.1
 done
+kill -0 "$SRV_PID" 2>/dev/null || { bad "the server died: $(tail -1 "$WORK/serve.log")"; exit 1; }
 HEALTH=$(curl -fsS "http://127.0.0.1:$HTTP_PORT/healthz")
 [[ "$(echo "$HEALTH" | json "d['status']")" == "ok" ]] && ok "GET /healthz reports ok" || bad "healthz: $HEALTH"
+# The served root must be the one this run created, not a foreign server's.
+[[ "$(echo "$HEALTH" | json "d['ca']")" == *"e2e Local Root CA"* ]] \
+  && ok "the server on :$HTTP_PORT answers for this test CA" \
+  || bad "the server on :$HTTP_PORT is not ours (ca=$(echo "$HEALTH" | json "d['ca']"))"
 
 # ------------------------------------------------------------------ 3. ca.pem
 step "3. distribute the root certificate"
@@ -80,8 +96,8 @@ curl -fsS --cacert "$WORK/ca.pem" "https://127.0.0.1:$HTTPS_PORT/healthz" >/dev/
 step "3b. the names of the API's own certificate"
 "${M[@]}" ca san --add dns:minissl.test --add ip:127.0.0.1 >"$WORK/san.log" 2>&1 \
   && ok "ca san --add accepted" || { bad "ca san --add failed"; cat "$WORK/san.log"; }
-curl -fsS --cacert "$WORK/ca.pem" --resolve minissl.test:19443:127.0.0.1 \
-  "https://minissl.test:19443/healthz" >/dev/null \
+curl -fsS --cacert "$WORK/ca.pem" --resolve "minissl.test:$HTTPS_PORT:127.0.0.1" \
+  "https://minissl.test:$HTTPS_PORT/healthz" >/dev/null \
   && ok "a running server serves the new name, no restart" \
   || bad "the configured FQDN is not served by the running API"
 openssl x509 -in "$STATE/server/cert.pem" -noout -text | grep -q "minissl.test" \
@@ -134,6 +150,169 @@ openssl verify -CAfile "$WORK/ca.pem" "$WORK/db.pem" >/dev/null && ok "the API-i
 curl -fsS -X DELETE -H "$AUTH" "http://127.0.0.1:$HTTP_PORT/v1/certs/db.local?reason=keyCompromise" >/dev/null \
   && ok "DELETE /v1/certs/db.local revoked it" || bad "revoke over the API failed"
 
+# ------------------------------------------------------------------ 6b. web
+step "6b. the web interface"
+# The interface holds the root of the server; the API keeps its own paths beside
+# it, so both are checked from one base address.
+UI="http://127.0.0.1:$HTTP_PORT"
+JAR="$WORK/jar.txt"; HEADERS="$WORK/headers.txt"
+rm -f "$JAR" "$HEADERS"
+
+# form_of PAGE ACTION reads the two values a page carries for the form that posts
+# to ACTION: the per-session _csrf and the single-use _form. They land in CSRF and
+# FORM; a form is not submittable without both.
+form_of() {
+  local page="$1" action="$2" body
+  CSRF=""; FORM=""
+  body=$(curl -fsS -b "$JAR" "$UI$page") || return 1
+  CSRF=$(printf '%s' "$body" | grep -o 'name="_csrf" value="[0-9a-f]*"' | head -1 | sed 's/.*value="//; s/"$//')
+  FORM=$(printf '%s' "$body" | grep -o "name=\"_form\" value=\"[^\"]*|${action}|[^\"]*\"" | head -1 | sed 's/.*value="//; s/"$//')
+  [[ -n "$CSRF" && -n "$FORM" ]]
+}
+
+curl -fsS "$UI/" | grep -q "Log in" && ok "GET / asks for the API token" || bad "no login page"
+curl -fsS "$UI/" | grep -q "<!doctype html>" && ok "GET / is the interface" || bad "/ is not the interface"
+curl -fsS "$UI/" | grep -q 'name="viewport"' && ok "the pages carry a viewport (usable on a phone)" || bad "no viewport meta"
+curl -fsS "$UI/" | grep -qi '<script' && bad "the interface ships JavaScript" || ok "no JavaScript in the markup"
+curl -fsS -D "$HEADERS" -o /dev/null "$UI/"
+grep -qi "content-security-policy:" "$HEADERS" && ok "the pages carry a Content-Security-Policy" || bad "no CSP header"
+grep -qi "cache-control: no-store" "$HEADERS" && ok "the pages are not cacheable" || bad "no Cache-Control"
+
+# The API keeps every path it has always had, next door.
+curl -fsS "$UI/v1" | json "d['name']" | grep -q "^minissl$" \
+  && ok "GET /v1 is the JSON index, with the interface on /" || bad "/v1 is not the index"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$UI/v1/nothing")
+[[ "$CODE" == "404" ]] && ok "an unknown /v1 path is a 404 (404)" || bad "unknown /v1 path returned $CODE"
+curl -s -H "$AUTH" "$UI/v1/nothing" | grep -q '"error"' \
+  && ok "and it answers a scripted client in JSON, not in HTML" || bad "the /v1 404 is not JSON"
+
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-urlencode "token=not-the-token" "$UI/login")
+[[ "$CODE" == "401" ]] && ok "a wrong token is refused (401)" || bad "a wrong token returned $CODE"
+
+CODE=$(curl -s -D "$HEADERS" -o /dev/null -w '%{http_code}' -c "$JAR" -X POST --data-urlencode "token=$TOKEN" "$UI/login")
+[[ "$CODE" == "303" ]] && ok "the API token logs a browser in (303)" || bad "login returned $CODE"
+grep -qi "set-cookie: minissl_session=" "$HEADERS" && ok "a session cookie was set" || bad "no session cookie"
+grep -qi "httponly" "$HEADERS" && ok "the session cookie is HttpOnly" || bad "the session cookie is not HttpOnly"
+grep -qi "samesite=strict" "$HEADERS" && ok "the session cookie is SameSite=Strict" || bad "the cookie is not SameSite=Strict"
+grep -qi "path=/;" "$HEADERS" && ok "the cookie is scoped to the interface" || bad "the cookie is not scoped to /"
+
+# Keep a copy of this session: section 9 checks what a rotation does to it.
+cp "$JAR" "$WORK/jar_keep.txt"
+curl -fsS -b "$JAR" "$UI/certs" | grep -q "api.local" && ok "GET /certs lists the certificates" || bad "the list is missing"
+curl -fsS -b "$JAR" "$UI/ca" | grep -q "BEGIN CERTIFICATE" && ok "GET /ca shows the root certificate" || bad "no root PEM"
+curl -fsS -b "$JAR" "$UI/ca" | grep -q "PRIVATE KEY" && bad "the root page serves a private key" || ok "the root page serves no key"
+curl -fsS -b "$JAR" "$UI/ca" | grep -Eqi 'href="[^"]*key' && bad "the root page links to a key file" || ok "the root page links to no key file"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$UI/certs/server/file/key.pem")
+[[ "$CODE" == "403" ]] && ok "the CA's own private key is refused (403)" || bad "the CA's own key was served ($CODE)"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$UI/v1/certs/server?include=key")
+[[ "$CODE" == "403" ]] && ok "the JSON API refuses it too (403)" || bad "the API served the CA's own key ($CODE)"
+curl -s -H "$AUTH" "$UI/v1/certs/api.local?include=key" | grep -q "PRIVATE KEY" \
+  && ok "the API still serves a client key, as documented" || bad "the API refused a client key"
+curl -fsS -b "$JAR" "$UI/certs/server" | grep -q "key.pem" && bad "the CA's own page offers a key" || ok "the CA's own page offers no key"
+curl -fsS -b "$JAR" "$UI/certs/server/file/chain.pem" | grep -q "BEGIN CERTIFICATE" && ok "the CA's own public chain still downloads" || bad "the CA's chain is missing"
+grep -q "PRIVATE KEY" "$STATE/ca/ca.key" && ok "the root key is untouched on disk, mode $(mode "$STATE/ca/ca.key")"
+BASE="http://127.0.0.1:$HTTP_PORT"
+curl -fsS -b "$JAR" "$UI/crl" | grep -Eqi 'href="[^"]*key' && bad "the CRL page links to a key file" || ok "the CRL page links to no key file"
+for f in ca.pem crl.pem crl.der; do
+  curl -fsS "$BASE/$f" -o "$WORK/pub.$f" || bad "GET /$f failed"
+  grep -aq "PRIVATE KEY" "$WORK/pub.$f" && bad "/$f carries key material" || ok "/$f is public signed data"
+done
+openssl crl -in "$WORK/pub.crl.pem" -noout >/dev/null 2>&1 && ok "the public crl.pem parses as a CRL" || bad "crl.pem is not a CRL"
+
+# The two values of the issue form: every mutating form carries both.
+form_of "/certs/new" "/certs" && ok "the issue form carries a per-session value and a single-use one" \
+  || bad "no form values on the issue form"
+
+curl -fsS -b "$JAR" -X POST --data-urlencode "id=web.local" --data-urlencode "_csrf=$CSRF" \
+  --data-urlencode "_form=$FORM" \
+  --data-urlencode "sans=dns:web.local
+ip:127.0.0.1" "$UI/certs" >"$WORK/issue.html"
+grep -q "Certificate issued" "$WORK/issue.html" && ok "the issue form issued a certificate" || bad "the issue form failed"
+grep -q "PRIVATE KEY" "$WORK/issue.html" && ok "the key is shown on the result page" || bad "no key on the result page"
+"${M[@]}" show web.local >/dev/null 2>&1 && ok "the certificate is in the CA database" || bad "web.local is missing from the database"
+
+for f in cert.pem key.pem chain.pem ca.pem; do
+  curl -fsS -b "$JAR" "$UI/certs/web.local/file/$f" -o "$WORK/web.$f" || bad "downloading $f failed"
+done
+openssl x509 -in "$WORK/web.cert.pem" -noout -subject >/dev/null 2>&1 && ok "cert.pem is a certificate" || bad "cert.pem is not a certificate"
+openssl verify -CAfile "$WORK/ca.pem" "$WORK/web.cert.pem" >/dev/null && ok "the web-issued leaf verifies against the root" || bad "the web-issued leaf does not verify"
+grep -q "PRIVATE KEY" "$WORK/web.key.pem" && ok "key.pem downloads" || bad "key.pem is not a key"
+[[ "$(grep -c 'BEGIN CERTIFICATE' "$WORK/web.chain.pem")" == "2" ]] && ok "chain.pem carries the leaf and the root" || bad "chain.pem is wrong"
+cmp -s "$WORK/web.ca.pem" "$WORK/ca.pem" && ok "ca.pem from the interface is the distributed root" || bad "ca.pem differs from the root"
+
+# The interface at the root must not swallow the API's method handling: a known
+# path under another method is 405 with an Allow header, not the interface's 404.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -X PUT "$UI/v1/certs")
+[[ "$CODE" == "405" ]] && ok "a wrong method on a known API path is 405 (405)" || bad "PUT /v1/certs returned $CODE"
+curl -s -D - -o /dev/null -H "$AUTH" -X PUT "$UI/v1/certs" | grep -qi "^allow: GET, HEAD, POST" \
+  && ok "with an Allow header naming the methods, HEAD included" || bad "the 405 carries no Allow header"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -X POST "$BASE/ca.pem")
+[[ "$CODE" == "405" ]] && ok "the public files answer a POST the same way (405)" || bad "POST /ca.pem returned $CODE"
+
+# One name per line: a comma inside a URI and a space inside a quoted mailbox
+# belong to the value, and the form must hand the line over whole.
+form_of "/certs/new" "/certs" && curl -fsS -b "$JAR" -X POST --data-urlencode "id=odd.local" \
+  --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" \
+  --data-urlencode 'sans=email:"a b"@example.test
+uri:https://odd.local/a,b' "$UI/certs" | grep -q "Certificate issued" \
+  && ok "the form issued a mailbox with a space and a URI with a comma" || bad "the form split a value"
+"${M[@]}" show odd.local | grep -q 'email:"a b"@example.test' \
+  && ok "the leaf carries the mailbox whole" || bad "the mailbox SAN was split"
+"${M[@]}" show odd.local | grep -q 'uri:https://odd.local/a,b' \
+  && ok "the leaf carries the URI whole" || bad "the URI SAN was split"
+
+# The form owns /certs/new, so a certificate carrying that id — which the CA
+# derives from a dns:new name when the field is blank — is read through the alias.
+form_of "/certs/new" "/certs" && curl -fsS -b "$JAR" -X POST --data-urlencode "id=new" \
+  --data-urlencode "sans=dns:new" --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" \
+  "$UI/certs" | grep -q "Certificate issued" \
+  && ok "the form issued a certificate with the id new" || bad "issuing id new failed"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$UI/certs/id/new")
+[[ "$CODE" == "200" ]] && ok "GET /certs/id/new serves it" || bad "/certs/id/new returned $CODE"
+curl -fsS -b "$JAR" "$UI/certs/new" | grep -q "Issue a certificate" \
+  && ok "and /certs/new is still the issue form" || bad "/certs/new is no longer the form"
+
+# The fallback covers the exact index path too: ServeMux redirects a PUT /v1 to
+# /v1/ when only "GET /v1" is registered, and names HEAD for a GET route.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -X PUT "$UI/v1")
+[[ "$CODE" == "405" ]] && ok "PUT /v1 reports the method, no redirect (405)" || bad "PUT /v1 returned $CODE"
+curl -s -D - -o /dev/null -H "$AUTH" -X PUT "$UI/v1" | grep -qi "^allow: GET, HEAD" \
+  && ok "the index names HEAD in Allow, as the mux does" || bad "PUT /v1 names no HEAD"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -X PUT "$UI/v1/%63erts")
+[[ "$CODE" == "405" ]] && ok "an escaped spelling of a known path is that path (405)" \
+  || bad "PUT /v1/%63erts returned $CODE"
+
+# A renewal resubmitted by the browser (the "resend the form?" prompt) must not
+# supersede the certificate the user is holding.
+form_of "/certs/web.local" "/certs/web.local/renew" && ok "the renew form carries both values" \
+  || bad "no form values on the renew form"
+curl -fsS -b "$JAR" -X POST --data-urlencode "lifetime=30d" --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" \
+  "$UI/certs/web.local/renew" | grep -q "Certificate renewed" && ok "the renew form renewed it" || bad "the renew form failed"
+SERIAL=$("${M[@]}" show web.local --json | json "d['serial']")
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -X POST --data-urlencode "lifetime=30d" \
+  --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" "$UI/certs/web.local/renew")
+[[ "$CODE" == "403" ]] && ok "resubmitting that form is refused (403)" || bad "a resubmitted form ran again ($CODE)"
+[[ "$("${M[@]}" show web.local --json | json "d['serial']")" == "$SERIAL" ]] \
+  && ok "and it superseded nothing: the downloaded certificate stands" || bad "the resubmitted form renewed again"
+
+CSRF_REVOKE_PAGE="/certs/web.local"
+form_of "$CSRF_REVOKE_PAGE" "/certs/web.local/revoke" && ok "the certificate page carries a per-session form value" \
+  || bad "no csrf value on the page"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -X POST --data-urlencode "reason=keyCompromise" "$UI/certs/web.local/revoke")
+[[ "$CODE" == "403" ]] && ok "a form post without those values is refused (403)" || bad "an unsigned form post returned $CODE"
+[[ "$("${M[@]}" show web.local --json | json "d['status']")" == "active" ]] && ok "and it revoked nothing" || bad "an unsigned form post revoked the certificate"
+
+form_of "/certs/web.local" "/certs/web.local/revoke"
+curl -fsS -b "$JAR" -X POST --data-urlencode "reason=keyCompromise" --data-urlencode "_csrf=$CSRF" \
+  --data-urlencode "_form=$FORM" "$UI/certs/web.local/revoke" | grep -q "Revoked for keyCompromise" \
+  && ok "the signed form revoked the certificate" || bad "the signed revoke form failed"
+curl -fsS -b "$JAR" "$UI/crl" | grep -q "keyCompromise" && ok "the CRL page lists the revocation" || bad "the CRL page has no entry"
+curl -fsS -b "$JAR" "$UI/certs/web.local" | grep -q "Unrevoke" && ok "a revoked certificate offers unrevoke" || bad "no unrevoke form"
+
+form_of "/certs" "/logout"
+curl -s -o /dev/null -b "$JAR" -c "$JAR" -X POST --data-urlencode "_csrf=$CSRF" --data-urlencode "_form=$FORM" "$UI/logout"
+curl -fsS -b "$JAR" "$UI/certs" | grep -q "Log in" && ok "logout ends the session" || bad "the session survived logout"
+
 # ------------------------------------------------------------------ 7. CRL
 step "7. the certificate revocation list"
 curl -fsS "http://127.0.0.1:$HTTP_PORT/crl.pem" -o "$WORK/crl.pem"
@@ -164,6 +343,47 @@ step "8. renew"
 REVOKED=$("${M[@]}" crl --json | json "d['crl']['revoked']")
 [[ "$REVOKED" -ge 1 ]] && ok "the superseded serial is on the CRL ($REVOKED entries)" || bad "renewal published no CRL entry"
 
+# A short renewal of the CA's own leaf is what the listener serves: the serial the
+# renewal returned, for the span that was asked for. An auto-renewal window of a
+# fixed 30 days reissued it on the next handshake, with a serial nobody returned.
+NEWSER=$(curl -fsS -H "$AUTH" -X POST -H "Content-Type: application/json" \
+  -d '{"lifetime":"10d"}' "$UI/v1/certs/server/renew" | json "d['serial']")
+[[ -n "$NEWSER" ]] && ok "the API renewed the CA's own leaf for 10 days (serial $NEWSER)" \
+  || bad "renewing the CA's own leaf failed"
+echo | openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -CAfile "$WORK/ca.pem" 2>/dev/null \
+  | openssl x509 -out "$WORK/tls.pem" 2>/dev/null
+SERVED=$(openssl x509 -in "$WORK/tls.pem" -noout -serial | cut -d= -f2)
+hex2int() { python3 -c "print(int('$1', 16))"; }
+[[ "$(hex2int "$SERVED")" == "$(hex2int "$NEWSER")" ]] \
+  && ok "the TLS listener serves that serial, no restart" \
+  || bad "the listener serves serial $SERVED; the renewal returned $NEWSER"
+if openssl x509 -in "$WORK/tls.pem" -noout -checkend $((9 * 86400)) >/dev/null 2>&1 &&
+   ! openssl x509 -in "$WORK/tls.pem" -noout -checkend $((11 * 86400)) >/dev/null 2>&1; then
+  ok "and it is the 10-day leaf, not a reissue with the default lifetime"
+else
+  bad "the served leaf is not the 10-day leaf that was renewed"
+fi
+
+# Six minutes is the span where the clock-skew allowance used to eat the
+# certificate whole: it came back with a minute left, already inside its own
+# renewal window, and the listener served a reissue instead of the serial it gave back.
+MIN6=$(curl -fsS -H "$AUTH" -X POST -H "Content-Type: application/json" \
+  -d '{"lifetime":"6m"}' "$UI/v1/certs/server/renew" | json "d['serial']")
+[[ -n "$MIN6" ]] && ok "the API renewed the CA's own leaf for six minutes (serial $MIN6)" \
+  || bad "renewing the CA's own leaf for six minutes failed"
+echo | openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -CAfile "$WORK/ca.pem" 2>/dev/null \
+  | openssl x509 -out "$WORK/tls6.pem" 2>/dev/null
+SERVED6=$(openssl x509 -in "$WORK/tls6.pem" -noout -serial | cut -d= -f2)
+[[ "$(hex2int "$SERVED6")" == "$(hex2int "$MIN6")" ]] \
+  && ok "the listener serves the six-minute leaf it was given" \
+  || bad "the listener serves serial $SERVED6; the renewal returned $MIN6"
+if openssl x509 -in "$WORK/tls6.pem" -noout -checkend $((5 * 60)) >/dev/null 2>&1 &&
+   ! openssl x509 -in "$WORK/tls6.pem" -noout -checkend $((7 * 60)) >/dev/null 2>&1; then
+  ok "and it has the six minutes that were asked for"
+else
+  bad "the served leaf is not the six-minute leaf that was renewed"
+fi
+
 # ------------------------------------------------------------------ 9. token
 step "9. rotate the API token"
 NEW=$("${M[@]}" token --rotate 2>/dev/null | head -1)
@@ -172,6 +392,17 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" 
 [[ "$CODE" == "401" ]] && ok "the old token stops working" || bad "the old token still works ($CODE)"
 curl -fsS -H "Authorization: Bearer $NEW" "http://127.0.0.1:$HTTP_PORT/v1/certs" >/dev/null \
   && ok "the new token works" || bad "the new token does not work"
+
+# A browser session is signed with a key derived from the token, so a rotation ends
+# it on the next request — not at some point in the following 24 hours.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$WORK/jar_keep.txt" "$UI/certs")
+[[ "$CODE" == "200" ]] && ok "the page answers as the login form (200)" || bad "the logged-out page returned $CODE"
+curl -fsS -b "$WORK/jar_keep.txt" "$UI/certs" | grep -q "Log out" \
+  && bad "a browser session survived the token rotation" || ok "no browser session survives the token rotation"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -c "$WORK/jar_new.txt" -X POST --data-urlencode "token=$NEW" "$UI/login")
+[[ "$CODE" == "303" ]] && ok "the new token signs a browser in (303)" || bad "the new token cannot sign a browser in ($CODE)"
+curl -fsS -b "$WORK/jar_new.txt" "$UI/certs" | grep -q "Log out" \
+  && ok "and that session works" || bad "the new session does not work"
 
 # ------------------------------------------------------------------ 10. stop
 step "10. shutdown"
