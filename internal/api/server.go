@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,7 @@ type Server struct {
 	leaf      *tls.Certificate
 	leafCheck time.Time
 	cfgStamp  time.Time // mtime of config.json when the leaf was built
+	leafStamp time.Time // mtime of the leaf's own cert.pem when it was built
 	publicURL string
 	startedAt time.Time
 	httpAddr  string
@@ -177,16 +179,23 @@ func (s *Server) maintain(ctx context.Context) {
 }
 
 // serverLeaf returns the current TLS leaf, reissuing it when it is missing,
-// expiring within 30 days, revoked, or missing a name the server is reached on.
+// revoked, within its renewal window, or missing a configured name.
 func (s *Server) serverLeaf() (*tls.Certificate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// The leaf is cached for an hour, and the cache is dropped the moment the
 	// configuration changes under the server: `minissl ca san --add dns:ca.example`
 	// in another shell takes effect on the next handshake, without a restart.
+	//
+	// The leaf file is watched as well. Renewing it — `minissl renew server`, the
+	// API or the renew form — replaces the file and puts the old serial on the CRL,
+	// so a cached leaf must not go on serving a serial the CRL has revoked: the
+	// next handshake reloads it instead of waiting out the hour.
 	stamp, stampErr := s.ca.ConfigStamp()
+	certStamp, certErr := s.ca.ServerCertStamp()
 	if s.leaf != nil && time.Now().Before(s.leafCheck) &&
-		(stampErr == nil && stamp.Equal(s.cfgStamp)) {
+		(stampErr == nil && stamp.Equal(s.cfgStamp)) &&
+		(certErr == nil && certStamp.Equal(s.leafStamp)) {
 		return s.leaf, nil
 	}
 	certPEM, keyPEM, err := s.ca.EnsureServerCert(30 * 24 * time.Hour)
@@ -199,7 +208,18 @@ func (s *Server) serverLeaf() (*tls.Certificate, error) {
 	}
 	s.leaf = &leaf
 	s.leafCheck = time.Now().Add(time.Hour)
+	// The cache must not outlive the leaf inside it. A leaf renewed for fifteen
+	// minutes is picked up at once and then has ten minutes left, with the next
+	// check an hour away: the listener would go on presenting a certificate past
+	// its expiry until the hourly maintenance cleared the cache. So the deadline of
+	// the cache is the deadline of the leaf, the same rule the CA applies to it.
+	if crt, err := x509.ParseCertificate(leaf.Certificate[0]); err == nil {
+		if dl := ca.LeafRenewDeadline(crt.NotBefore, crt.NotAfter, 30*24*time.Hour); dl.Before(s.leafCheck) {
+			s.leafCheck = dl
+		}
+	}
 	s.cfgStamp = stamp
+	s.leafStamp = certStamp // the stamp taken before the build, as cfgStamp is
 	return s.leaf, nil
 }
 
