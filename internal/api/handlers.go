@@ -271,6 +271,13 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		case "chain":
 			out["chain_pem"] = string(chainPEM)
 		case "key":
+			if rec.Kind == ca.KindServer {
+				// CA-side key material: the API refuses the CA's own TLS leaf key
+				// exactly as the interface does, so the guarantee in the README
+				// holds for both. The root key has no route at all.
+				writeErr(w, http.StatusForbidden, "forbidden", "the private key of the CA's own certificate is not served")
+				return
+			}
 			out["key_pem"] = string(keyPEM)
 		case "ca":
 			caPEM, err := s.ca.RootPEM()
@@ -349,11 +356,15 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	keyPEM := res.KeyPEM
+	if res.Record.Kind == ca.KindServer {
+		keyPEM = nil // the CA's own leaf key is not served, see handleGet
+	}
 	caPEM, _ := s.ca.RootPEM()
 	writeJSON(w, http.StatusOK, issueResponse{
 		certView: viewOf(&res.Record),
 		CertPEM:  string(res.CertPEM),
-		KeyPEM:   string(res.KeyPEM),
+		KeyPEM:   string(keyPEM),
 		ChainPEM: string(res.ChainPEM),
 		CAPem:    string(caPEM),
 		CRL:      res.CRL,
