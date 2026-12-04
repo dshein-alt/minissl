@@ -288,6 +288,18 @@ func (c *CA) Root() (*x509.Certificate, error) {
 	return crt, nil
 }
 
+// ServerCertStamp is the modification time of the CA's own TLS leaf on disk.
+// The server watches it: renewing that leaf — from the CLI, the API or the web
+// interface — replaces the file and puts the old serial on the CRL, so a leaf
+// cached in memory must not outlive the file it was built from.
+func (c *CA) ServerCertStamp() (time.Time, error) {
+	st, err := os.Stat(filepath.Join(c.ClientDir(IDServer), FileCert))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.ModTime(), nil
+}
+
 // RootPEM returns the root certificate in PEM form, exactly as stored: this is
 // what GET /ca.pem serves for distribution.
 func (c *CA) RootPEM() ([]byte, error) {

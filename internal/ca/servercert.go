@@ -82,6 +82,17 @@ func sanArgs(dns []string, ips []net.IP) []string {
 	return out
 }
 
+// LeafRenewDeadline starts the renewal window for a leaf signed by this CA.
+// The window is at most minRemaining or one third of the lifetime after signing.
+// The CA and TLS cache share this deadline.
+func LeafRenewDeadline(notBefore, notAfter time.Time, minRemaining time.Duration) time.Time {
+	signedAt := notBefore.Add(leafClockSkew)
+	if lifetime := notAfter.Sub(signedAt); lifetime > 0 {
+		minRemaining = min(minRemaining, lifetime/3)
+	}
+	return notAfter.Add(-minRemaining)
+}
+
 // EnsureServerCert returns the PEM of the server's own TLS leaf, issuing (or
 // reissuing) it when it is missing, revoked, expiring within minRemaining, or
 // missing one of the names in ServerSANs.
@@ -135,7 +146,13 @@ func (c *CA) serverLeafUsable(minRemaining time.Duration, want SANs) (certPEM, k
 	if err != nil {
 		return nil, nil, false
 	}
-	if time.Now().Add(minRemaining).After(crt.NotAfter) {
+	// Renew it when the leaf is running out of life — measured against its own
+	// lifetime, not a fixed window. A leaf renewed for ten days on purpose has
+	// three days of margin under this rule and is left in service; a leaf of the
+	// default length with less than the requested window left is replaced. A fixed
+	// 30-day window would replace a ten-day renewal on the next lookup, so that
+	// renewing the CA's own leaf for a short span would have no effect at all.
+	if time.Now().After(LeafRenewDeadline(crt.NotBefore, crt.NotAfter, minRemaining)) {
 		return nil, nil, false // expiring soon: renew it now
 	}
 	// A name that is configured but absent from the certificate in service
