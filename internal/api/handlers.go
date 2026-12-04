@@ -75,6 +75,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			"POST   /v1/unrevoke         remove a certificate from the CRL",
 			"GET    /v1/crl              CRL summary",
 			"POST   /v1/crl/refresh      regenerate the CRL",
+			"POST   /v1/mcp              MCP endpoint (Streamable HTTP, tools): 2026-07-28 and 2025-11-25",
 		},
 		"auth": "Authorization: Bearer <token>",
 		"ui":   s.uiIndex(),

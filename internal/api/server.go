@@ -56,6 +56,9 @@ type Server struct {
 	startedAt time.Time
 	httpAddr  string
 	httpsAddr string
+
+	mcpTokens *mcpBucket       // the tools/call limit, shared by both listeners
+	mcpNow    func() time.Time // the bucket's clock, fixed by a test that watches it refill
 }
 
 // New builds a Server. Nothing is bound until Run is called.
@@ -76,6 +79,8 @@ func New(c *ca.CA, opt Options) *Server {
 	}
 	s.publicURL = strings.TrimRight(c.Config().PublicURL, "/")
 	s.startedAt = time.Now()
+	s.mcpTokens = newMCPBucket(s.startedAt)
+	s.mcpNow = time.Now
 	if opt.Web {
 		s.web = web.New(c, web.Options{
 			Token:     opt.Token,
@@ -313,6 +318,13 @@ func (s *Server) Handler() http.Handler {
 				"%s is not allowed on %s; it takes %s", r.Method, r.URL.Path, allowText)
 		})
 	}
+	// The MCP endpoint: one path, POST only, and the Origin check in front of
+	// everything — including the method and the token, because the request worth
+	// stopping is the one a rebinding browser can sign with a token the user
+	// already holds. It is a route of this mux, not of the interface, so
+	// `serve --no-web` keeps it.
+	mux.Handle("/v1/mcp", s.mcpGuard(onlyMethods("POST", s.auth(s.handleMCP))))
+
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint; the index is on GET /v1")
 	})
