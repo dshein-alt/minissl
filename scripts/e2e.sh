@@ -36,6 +36,16 @@ trap cleanup EXIT
 need() { command -v "$1" >/dev/null 2>&1 || { echo "e2e: $1 is required" >&2; exit 2; }; }
 need curl; need openssl; need python3
 
+# The run owns the addresses it talks to: 127.0.0.1 and the synthetic names it
+# signs certificates for. A shell with a corporate proxy exported would have
+# curl send those requests out through the proxy, which has never heard of
+# minissl.test, and every check would fail on the way to the server. The bypass
+# is NO_PROXY, so the script names the hosts it owns in it; anything already set
+# is kept.
+NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,minissl.test,api.local,db.local,web.local,odd.local"
+no_proxy="$NO_PROXY"
+export NO_PROXY no_proxy
+
 # json <expression> reads one JSON document on stdin and prints one value.
 json() { python3 -c 'import sys,json;d=json.load(sys.stdin);print('"$1"')'; }
 mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
